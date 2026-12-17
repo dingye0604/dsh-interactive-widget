@@ -1,0 +1,7 @@
+# dsh-interactive-widget — bundle patch.
+#
+# Registers both the Host tool (`render_widget` via lib/index.js) and the
+# Web/Desktop Client slot renderer (`tool.call.toolview` via lib/client.js).
+- insert:
+    - id: tool-interactive-widget
+      name: dsh-interactive-widget
