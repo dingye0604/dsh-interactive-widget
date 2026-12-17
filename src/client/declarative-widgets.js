@@ -1,0 +1,1489 @@
+/**
+ * Native React + HiDPI Canvas declarative widget renderer for DeepSeek Harness.
+ *
+ * Supports 8 built-in widget types with zero external runtime dependencies:
+ *   1. plot       — Cartesian curves, waveforms, spectra (stem), log-axis Bode plots
+ *   2. polar      — Polar plots, antenna radiation patterns (linear & dB), phasor vectors
+ *   3. chart      — Bar, line, donut/pie, scatter charts (optionally slider-driven)
+ *   4. calculator — Interactive formula calculator & KPI readout cards
+ *   5. quiz       — Multiple-choice quiz with instant scoring & explanations
+ *   6. flashcards — Flippable recall deck with mastery tracking & shuffle
+ *   7. timeline   — Interactive chronological/step timeline with expandable detail
+ *   8. compare    — Searchable, sortable comparison matrix with highlighted column
+ */
+
+export const SUPPORTED_WIDGET_TYPES = Object.freeze([
+  'plot',
+  'polar',
+  'chart',
+  'calculator',
+  'quiz',
+  'flashcards',
+  'timeline',
+  'compare',
+])
+
+export function createDeclarativeWidgets(React, mathApi) {
+  const { createElement: h, useEffect, useMemo, useRef, useState } = React
+  const { compileMathExpression } = mathApi
+
+  const FALLBACK_PALETTE = [
+    '#4d6bfe',
+    '#e09145',
+    '#2ea885',
+    '#9a6bff',
+    '#e05a6d',
+    '#3aa0d8',
+    '#c9a227',
+  ]
+
+  function seriesPalette(theme) {
+    const primary = (theme && theme.accent) || FALLBACK_PALETTE[0]
+    return [primary, ...FALLBACK_PALETTE.filter((c) => c.toLowerCase() !== primary.toLowerCase())]
+  }
+
+  function formatNumber(val, precision) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '—'
+    if (typeof precision === 'number' && Number.isInteger(precision) && precision >= 0 && precision <= 8) {
+      return val.toFixed(precision)
+    }
+    const abs = Math.abs(val)
+    if (abs === 0) return '0'
+    if (abs >= 1e5 || abs < 1e-3) return val.toExponential(2)
+    if (abs >= 100) return val.toFixed(1).replace(/\.0$/, '')
+    if (abs >= 1) return val.toFixed(2).replace(/\.?0+$/, '')
+    return val.toFixed(3).replace(/\.?0+$/, '')
+  }
+
+  function normalizeParams(rawParams) {
+    if (!Array.isArray(rawParams)) return []
+    return rawParams
+      .filter((p) => p && typeof p === 'object' && typeof p.name === 'string' && p.name.trim())
+      .map((p) => {
+        const min = Number.isFinite(Number(p.min)) ? Number(p.min) : 0
+        const max = Number.isFinite(Number(p.max)) ? Number(p.max) : min + 10
+        const value = Number.isFinite(Number(p.value)) ? Number(p.value) : (min + max) / 2
+        const span = Math.abs(max - min) || 1
+        const step = Number.isFinite(Number(p.step)) && Number(p.step) > 0
+          ? Number(p.step)
+          : Number((span / 100).toPrecision(2))
+        return {
+          name: p.name.trim(),
+          label: typeof p.label === 'string' && p.label.trim() ? p.label.trim() : p.name.trim(),
+          min,
+          max: max === min ? min + 1 : max,
+          step,
+          value,
+          unit: typeof p.unit === 'string' ? p.unit : '',
+        }
+      })
+  }
+
+  function initialParamMap(params) {
+    const out = {}
+    for (let i = 0; i < params.length; i++) {
+      out[params[i].name] = params[i].value
+    }
+    return out
+  }
+
+  function useMeasuredWidth(ref, fallbackWidth) {
+    const [width, setWidth] = useState(fallbackWidth || 560)
+    useEffect(() => {
+      const el = ref.current
+      if (!el) return undefined
+      const measure = () => {
+        const w = Math.floor(el.getBoundingClientRect().width)
+        if (w > 120) setWidth(w)
+      }
+      measure()
+      if (typeof ResizeObserver !== 'function') return undefined
+      const ro = new ResizeObserver(measure)
+      ro.observe(el)
+      return () => ro.disconnect()
+    }, [ref])
+    return width
+  }
+
+  function ParamSliders({ params, values, onChange, editable }) {
+    if (!params || params.length === 0) return null
+    return h('div', { className: 'dsh-w-params' },
+      params.map((p) => {
+        const val = values[p.name] !== undefined ? values[p.name] : p.value
+        return h('div', { key: p.name, className: 'dsh-w-param' },
+          h('div', { className: 'dsh-w-param-head' },
+            h('label', { className: 'dsh-w-param-label' }, p.label),
+            editable
+              ? h('div', { className: 'dsh-w-param-input-wrap' },
+                h('input', {
+                  type: 'number',
+                  className: 'dsh-w-param-num',
+                  value: val,
+                  min: p.min,
+                  max: p.max,
+                  step: p.step,
+                  onChange: (e) => {
+                    const n = Number(e.target.value)
+                    if (Number.isFinite(n)) onChange(p.name, n)
+                  },
+                }),
+                p.unit ? h('span', { className: 'dsh-w-param-unit' }, p.unit) : null,
+              )
+              : h('span', {
+                className: 'dsh-w-param-val',
+                title: '双击恢复默认值',
+                onDoubleClick: () => onChange(p.name, p.value),
+              }, `${formatNumber(val)}${p.unit ? ' ' + p.unit : ''}`),
+          ),
+          h('input', {
+            type: 'range',
+            className: 'dsh-w-slider',
+            min: p.min,
+            max: p.max,
+            step: p.step,
+            value: val,
+            onChange: (e) => onChange(p.name, Number(e.target.value)),
+          }),
+        )
+      }),
+    )
+  }
+
+  function MetricsBar({ metrics, scope }) {
+    const compiled = useMemo(() => {
+      if (!Array.isArray(metrics)) return []
+      return metrics
+        .filter((m) => m && typeof m === 'object' && m.label)
+        .map((m) => {
+          let fn = () => NaN
+          try {
+            fn = compileMathExpression(m.expr !== undefined ? m.expr : m.value)
+          } catch {
+            fn = () => NaN
+          }
+          return {
+            label: String(m.label),
+            unit: typeof m.unit === 'string' ? m.unit : '',
+            precision: typeof m.precision === 'number' ? m.precision : undefined,
+            highlight: Boolean(m.highlight),
+            fn,
+          }
+        })
+    }, [metrics])
+
+    if (compiled.length === 0) return null
+    return h('div', { className: 'dsh-w-metrics' },
+      compiled.map((m, idx) => {
+        const val = m.fn(scope)
+        return h('div', {
+          key: `${m.label}-${idx}`,
+          className: 'dsh-w-metric-pill',
+          'data-highlight': m.highlight ? 'true' : 'false',
+        },
+          h('span', { className: 'dsh-w-metric-label' }, m.label),
+          h('span', { className: 'dsh-w-metric-value' },
+            `${formatNumber(val, m.precision)}${m.unit ? ' ' + m.unit : ''}`,
+          ),
+        )
+      }),
+    )
+  }
+
+  function hexOrColorAlpha(color, alpha) {
+    if (typeof color !== 'string') return `rgba(77, 107, 254, ${alpha})`
+    const m = /^#([0-9a-f]{6})$/i.exec(color.trim())
+    if (m) {
+      const hex = m[1]
+      const r = parseInt(hex.slice(0, 2), 16)
+      const g = parseInt(hex.slice(2, 4), 16)
+      const b = parseInt(hex.slice(4, 6), 16)
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`
+    }
+    const rgb = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/i.exec(color.trim())
+    if (rgb) return `rgba(${rgb[1]}, ${rgb[2]}, ${rgb[3]}, ${alpha})`
+    return color
+  }
+
+  /* ------------------------------------------------------------------------
+   * 1. PLOT WIDGET (Cartesian / Waveforms / Bode Log-Axis / Stem Spectra)
+   * ------------------------------------------------------------------------ */
+  function PlotWidget({ spec, theme, fullHeight }) {
+    const params = useMemo(() => normalizeParams(spec.params), [spec.params])
+    const [values, setValues] = useState(() => initialParamMap(params))
+    const [hiddenSeries, setHiddenSeries] = useState(() => ({}))
+    const [hoverX, setHoverX] = useState(null)
+    const wrapRef = useRef(null)
+    const canvasRef = useRef(null)
+    const width = useMeasuredWidth(wrapRef, 560)
+    const height = fullHeight ? Math.max(360, Math.min(540, Math.round(width * 0.45))) : 280
+    const palette = useMemo(() => seriesPalette(theme), [theme])
+
+    const xSpec = spec.x && typeof spec.x === 'object' ? spec.x : {}
+    const isLogX = xSpec.scale === 'log'
+    const xMin = Number.isFinite(Number(xSpec.min)) ? Number(xSpec.min) : (isLogX ? 1 : 0)
+    const xMax = Number.isFinite(Number(xSpec.max)) && Number(xSpec.max) > xMin
+      ? Number(xSpec.max)
+      : (isLogX ? xMin * 1000 : xMin + 10)
+    const samples = Math.max(60, Math.min(1200, Math.round(Number(xSpec.samples) || 400)))
+
+    const compiledSeries = useMemo(() => {
+      const list = Array.isArray(spec.series) ? spec.series : []
+      return list.map((s, idx) => {
+        let fn = null
+        if (typeof s.expr === 'string' && s.expr.trim()) {
+          try { fn = compileMathExpression(s.expr) } catch { fn = null }
+        }
+        return {
+          idx,
+          label: typeof s.label === 'string' && s.label.trim() ? s.label : `曲线 ${idx + 1}`,
+          style: s.style || 'line',
+          color: typeof s.color === 'string' && s.color.trim() ? s.color : palette[idx % palette.length],
+          fn,
+          points: Array.isArray(s.points) ? s.points : null,
+        }
+      })
+    }, [spec.series, palette])
+
+    const computed = useMemo(() => {
+      const logMin = isLogX ? Math.log10(Math.max(xMin, 1e-9)) : 0
+      const logMax = isLogX ? Math.log10(Math.max(xMax, Math.max(xMin, 1e-9) * 10)) : 1
+
+      const allSeriesPts = compiledSeries.map((s) => {
+        if (hiddenSeries[s.idx]) return []
+        if (s.points) {
+          return s.points
+            .filter((pt) => Array.isArray(pt) && pt.length >= 2 && Number.isFinite(Number(pt[0])) && Number.isFinite(Number(pt[1])))
+            .map((pt) => [Number(pt[0]), Number(pt[1])])
+        }
+        if (!s.fn) return []
+        const pts = []
+        const scope = { ...values }
+        for (let i = 0; i <= samples; i++) {
+          const u = i / samples
+          const x = isLogX ? Math.pow(10, logMin + u * (logMax - logMin)) : xMin + u * (xMax - xMin)
+          scope.x = x
+          scope.t = x
+          scope.f = x
+          const y = s.fn(scope)
+          pts.push([x, Number.isFinite(y) ? y : NaN])
+        }
+        return pts
+      })
+
+      let yMin = spec.y && Number.isFinite(Number(spec.y.min)) ? Number(spec.y.min) : Infinity
+      let yMax = spec.y && Number.isFinite(Number(spec.y.max)) ? Number(spec.y.max) : -Infinity
+      if (!Number.isFinite(yMin) || !Number.isFinite(yMax) || yMax <= yMin) {
+        let lo = Infinity
+        let hi = -Infinity
+        for (let s = 0; s < allSeriesPts.length; s++) {
+          const pts = allSeriesPts[s]
+          for (let i = 0; i < pts.length; i++) {
+            const y = pts[i][1]
+            if (Number.isFinite(y)) {
+              if (y < lo) lo = y
+              if (y > hi) hi = y
+            }
+          }
+        }
+        if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+          lo = -1
+          hi = 1
+        } else if (Math.abs(hi - lo) < 1e-9) {
+          lo -= 1
+          hi += 1
+        } else {
+          const pad = (hi - lo) * 0.1
+          lo -= pad
+          hi += pad
+        }
+        yMin = lo
+        yMax = hi
+      }
+      return { allSeriesPts, yMin, yMax, logMin, logMax }
+    }, [compiledSeries, hiddenSeries, values, samples, isLogX, xMin, xMax, spec.y])
+
+    const padL = 52
+    const padR = 18
+    const padT = 16
+    const padB = 34
+    const plotW = Math.max(80, width - padL - padR)
+    const plotH = Math.max(80, height - padT - padB)
+
+    const mapX = (x) => {
+      if (isLogX) {
+        const lx = Math.log10(Math.max(x, 1e-12))
+        return padL + ((lx - computed.logMin) / (computed.logMax - computed.logMin || 1)) * plotW
+      }
+      return padL + ((x - xMin) / (xMax - xMin || 1)) * plotW
+    }
+    const mapY = (y) => padT + (1 - (y - computed.yMin) / (computed.yMax - computed.yMin || 1)) * plotH
+
+    useEffect(() => {
+      const canvas = canvasRef.current
+      if (!canvas || typeof window === 'undefined') return
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
+      canvas.width = Math.round(width * dpr)
+      canvas.height = Math.round(height * dpr)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.scale(dpr, dpr)
+
+      // Solid opaque canvas fill
+      ctx.fillStyle = theme.bg
+      ctx.fillRect(0, 0, width, height)
+
+      const isDark = theme.scheme === 'dark'
+      const gridColor = isDark ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.08)'
+      const zeroColor = isDark ? 'rgba(255,255,255,0.24)' : 'rgba(0,0,0,0.22)'
+      const textColor = theme.muted
+
+      ctx.font = `11px ${theme.mono}`
+      ctx.fillStyle = textColor
+
+      // Horizontal grid + Y ticks
+      const yTicks = 5
+      ctx.textAlign = 'right'
+      ctx.textBaseline = 'middle'
+      for (let i = 0; i <= yTicks; i++) {
+        const yVal = computed.yMin + (i / yTicks) * (computed.yMax - computed.yMin)
+        const py = mapY(yVal)
+        ctx.strokeStyle = gridColor
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.moveTo(padL, py)
+        ctx.lineTo(padL + plotW, py)
+        ctx.stroke()
+        ctx.fillText(formatNumber(yVal), padL - 7, py)
+      }
+
+      // Vertical grid + X ticks
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'top'
+      if (isLogX) {
+        const dStart = Math.ceil(computed.logMin)
+        const dEnd = Math.floor(computed.logMax)
+        for (let d = dStart; d <= dEnd; d++) {
+          const xv = Math.pow(10, d)
+          const px = mapX(xv)
+          ctx.strokeStyle = gridColor
+          ctx.beginPath()
+          ctx.moveTo(px, padT)
+          ctx.lineTo(px, padT + plotH)
+          ctx.stroke()
+          ctx.fillText(d >= 0 && d <= 4 ? String(xv) : `1e${d}`, px, padT + plotH + 6)
+        }
+      } else {
+        const xTicks = 5
+        for (let i = 0; i <= xTicks; i++) {
+          const xv = xMin + (i / xTicks) * (xMax - xMin)
+          const px = mapX(xv)
+          ctx.strokeStyle = gridColor
+          ctx.beginPath()
+          ctx.moveTo(px, padT)
+          ctx.lineTo(px, padT + plotH)
+          ctx.stroke()
+          ctx.fillText(formatNumber(xv), px, padT + plotH + 6)
+        }
+      }
+
+      // Zero axes highlight
+      if (computed.yMin < 0 && computed.yMax > 0) {
+        const zy = mapY(0)
+        ctx.strokeStyle = zeroColor
+        ctx.lineWidth = 1.2
+        ctx.beginPath()
+        ctx.moveTo(padL, zy)
+        ctx.lineTo(padL + plotW, zy)
+        ctx.stroke()
+      }
+
+      // Axis labels
+      if (xSpec.label) {
+        ctx.textAlign = 'right'
+        ctx.textBaseline = 'bottom'
+        ctx.fillText(String(xSpec.label), padL + plotW, height - 2)
+      }
+      if (spec.y && spec.y.label) {
+        ctx.save()
+        ctx.translate(12, padT + plotH / 2)
+        ctx.rotate(-Math.PI / 2)
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'top'
+        ctx.fillText(String(spec.y.label), 0, 0)
+        ctx.restore()
+      }
+
+      // Clip to plot area before drawing series
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(padL, padT, plotW, plotH)
+      ctx.clip()
+
+      const baseY = Math.min(padT + plotH, Math.max(padT, mapY(0)))
+
+      for (let sIdx = 0; sIdx < compiledSeries.length; sIdx++) {
+        const s = compiledSeries[sIdx]
+        const pts = computed.allSeriesPts[sIdx]
+        if (!pts || pts.length === 0) continue
+
+        if (s.style === 'stem') {
+          ctx.strokeStyle = s.color
+          ctx.fillStyle = s.color
+          ctx.lineWidth = 1.6
+          for (let i = 0; i < pts.length; i++) {
+            const [xv, yv] = pts[i]
+            if (!Number.isFinite(yv)) continue
+            const px = mapX(xv)
+            const py = mapY(yv)
+            ctx.beginPath()
+            ctx.moveTo(px, baseY)
+            ctx.lineTo(px, py)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(px, py, 3, 0, Math.PI * 2)
+            ctx.fill()
+          }
+          continue
+        }
+
+        if (s.style === 'area') {
+          ctx.fillStyle = hexOrColorAlpha(s.color, isDark ? 0.22 : 0.16)
+          ctx.beginPath()
+          let started = false
+          let lastPx = padL
+          for (let i = 0; i < pts.length; i++) {
+            const [xv, yv] = pts[i]
+            if (!Number.isFinite(yv)) {
+              if (started) {
+                ctx.lineTo(lastPx, baseY)
+                ctx.closePath()
+                ctx.fill()
+                ctx.beginPath()
+                started = false
+              }
+              continue
+            }
+            const px = mapX(xv)
+            const py = mapY(yv)
+            if (!started) {
+              ctx.moveTo(px, baseY)
+              ctx.lineTo(px, py)
+              started = true
+            } else {
+              ctx.lineTo(px, py)
+            }
+            lastPx = px
+          }
+          if (started) {
+            ctx.lineTo(lastPx, baseY)
+            ctx.closePath()
+            ctx.fill()
+          }
+        }
+
+        ctx.strokeStyle = s.color
+        ctx.lineWidth = s.style === 'dashed' ? 1.6 : 2
+        ctx.setLineDash(s.style === 'dashed' ? [6, 4] : [])
+        ctx.beginPath()
+        let drawing = false
+        for (let i = 0; i < pts.length; i++) {
+          const [xv, yv] = pts[i]
+          if (!Number.isFinite(yv)) {
+            drawing = false
+            continue
+          }
+          const px = mapX(xv)
+          const py = mapY(yv)
+          if (!drawing) {
+            ctx.moveTo(px, py)
+            drawing = true
+          } else {
+            ctx.lineTo(px, py)
+          }
+        }
+        ctx.stroke()
+        ctx.setLineDash([])
+      }
+
+      // Hover crosshair
+      if (hoverX !== null) {
+        const hx = mapX(hoverX)
+        ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.35)' : 'rgba(0,0,0,0.28)'
+        ctx.lineWidth = 1
+        ctx.setLineDash([3, 3])
+        ctx.beginPath()
+        ctx.moveTo(hx, padT)
+        ctx.lineTo(hx, padT + plotH)
+        ctx.stroke()
+        ctx.setLineDash([])
+
+        const scope = { ...values, x: hoverX, t: hoverX, f: hoverX }
+        for (let sIdx = 0; sIdx < compiledSeries.length; sIdx++) {
+          const s = compiledSeries[sIdx]
+          if (hiddenSeries[s.idx] || !s.fn) continue
+          const yv = s.fn(scope)
+          if (!Number.isFinite(yv)) continue
+          const py = mapY(yv)
+          ctx.fillStyle = s.color
+          ctx.beginPath()
+          ctx.arc(hx, py, 4, 0, Math.PI * 2)
+          ctx.fill()
+        }
+      }
+
+      ctx.restore()
+    }, [width, height, theme, computed, compiledSeries, hiddenSeries, hoverX, values, isLogX, xMin, xMax, xSpec.label, spec.y])
+
+    const onMouseMove = (e) => {
+      const rect = e.currentTarget.getBoundingClientRect()
+      const rx = e.clientX - rect.left
+      if (rx < padL || rx > padL + plotW) {
+        setHoverX(null)
+        return
+      }
+      const u = (rx - padL) / plotW
+      const xv = isLogX ? Math.pow(10, computed.logMin + u * (computed.logMax - computed.logMin)) : xMin + u * (xMax - xMin)
+      setHoverX(xv)
+    }
+
+    const hoverReadout = useMemo(() => {
+      if (hoverX === null) return null
+      const scope = { ...values, x: hoverX, t: hoverX, f: hoverX }
+      const items = compiledSeries
+        .filter((s) => !hiddenSeries[s.idx] && s.fn)
+        .map((s) => ({ label: s.label, color: s.color, y: s.fn(scope) }))
+      return { x: hoverX, items }
+    }, [hoverX, values, compiledSeries, hiddenSeries])
+
+    return h('div', { className: 'dsh-w-body', ref: wrapRef },
+      h(ParamSliders, {
+        params,
+        values,
+        onChange: (k, v) => setValues((prev) => ({ ...prev, [k]: v })),
+      }),
+      h('div', { className: 'dsh-w-canvas-wrap' },
+        h('canvas', {
+          ref: canvasRef,
+          className: 'dsh-w-canvas',
+          style: { width: `${width}px`, height: `${height}px` },
+          onMouseMove,
+          onMouseLeave: () => setHoverX(null),
+        }),
+        hoverReadout ? h('div', { className: 'dsh-w-tooltip' },
+          h('span', { className: 'dsh-w-tooltip-x' }, `x = ${formatNumber(hoverReadout.x)}`),
+          hoverReadout.items.map((it, i) => h('span', { key: i, className: 'dsh-w-tooltip-item' },
+            h('span', { className: 'dsh-w-legend-swatch', style: { backgroundColor: it.color } }),
+            `${it.label}: ${formatNumber(it.y)}`,
+          )),
+        ) : null,
+      ),
+      compiledSeries.length > 0 ? h('div', { className: 'dsh-w-legend' },
+        compiledSeries.map((s) => h('button', {
+          key: s.idx,
+          type: 'button',
+          className: 'dsh-w-legend-btn',
+          'data-hidden': hiddenSeries[s.idx] ? 'true' : 'false',
+          onClick: () => setHiddenSeries((prev) => ({ ...prev, [s.idx]: !prev[s.idx] })),
+        },
+          h('span', { className: 'dsh-w-legend-swatch', style: { backgroundColor: s.color } }),
+          s.label,
+        )),
+      ) : null,
+      h(MetricsBar, { metrics: spec.metrics, scope: values }),
+    )
+  }
+
+  /* ------------------------------------------------------------------------
+   * 2. POLAR WIDGET (Polar Curves / Antenna Radiation Patterns / Phasors)
+   * ------------------------------------------------------------------------ */
+  function PolarWidget({ spec, theme, fullHeight }) {
+    const params = useMemo(() => normalizeParams(spec.params), [spec.params])
+    const [values, setValues] = useState(() => initialParamMap(params))
+    const [hiddenSeries, setHiddenSeries] = useState(() => ({}))
+    const [hoverPolar, setHoverPolar] = useState(null)
+    const wrapRef = useRef(null)
+    const canvasRef = useRef(null)
+    const width = useMeasuredWidth(wrapRef, 560)
+    const size = fullHeight ? Math.min(460, width - 24) : Math.min(340, Math.max(260, width - 24))
+    const palette = useMemo(() => seriesPalette(theme), [theme])
+
+    const thetaSpec = spec.theta && typeof spec.theta === 'object' ? spec.theta : {}
+    const tMin = Number.isFinite(Number(thetaSpec.min)) ? Number(thetaSpec.min) : 0
+    const tMax = Number.isFinite(Number(thetaSpec.max)) && Number(thetaSpec.max) > tMin
+      ? Number(thetaSpec.max)
+      : Math.PI * 2
+    const samples = Math.max(72, Math.min(1080, Math.round(Number(thetaSpec.samples) || 360)))
+    const dbScale = Boolean(spec.dbScale)
+    const dbFloor = -40
+
+    const compiledSeries = useMemo(() => {
+      const list = Array.isArray(spec.series) ? spec.series : []
+      return list.map((s, idx) => {
+        let fn = null
+        if (typeof s.expr === 'string' && s.expr.trim()) {
+          try { fn = compileMathExpression(s.expr) } catch { fn = null }
+        }
+        return {
+          idx,
+          label: typeof s.label === 'string' && s.label.trim() ? s.label : `极坐标 ${idx + 1}`,
+          style: s.style || 'area',
+          color: typeof s.color === 'string' && s.color.trim() ? s.color : palette[idx % palette.length],
+          fn,
+        }
+      })
+    }, [spec.series, palette])
+
+    const compiledVectors = useMemo(() => {
+      const list = Array.isArray(spec.vectors) ? spec.vectors : []
+      return list.map((v, idx) => {
+        let magFn = () => 1
+        let angFn = () => 0
+        try { magFn = compileMathExpression(v.mag !== undefined ? v.mag : 1) } catch {}
+        try { angFn = compileMathExpression(v.angle !== undefined ? v.angle : 0) } catch {}
+        return {
+          idx,
+          label: typeof v.label === 'string' ? v.label : `V${idx + 1}`,
+          unit: v.unit === 'rad' ? 'rad' : 'deg',
+          color: typeof v.color === 'string' && v.color.trim() ? v.color : palette[(compiledSeries.length + idx) % palette.length],
+          magFn,
+          angFn,
+        }
+      })
+    }, [spec.vectors, palette, compiledSeries.length])
+
+    const computed = useMemo(() => {
+      const scope = { ...values }
+      const rawCurves = compiledSeries.map((s) => {
+        if (hiddenSeries[s.idx] || !s.fn) return []
+        const pts = []
+        for (let i = 0; i <= samples; i++) {
+          const theta = tMin + (i / samples) * (tMax - tMin)
+          scope.theta = theta
+          scope.phi = theta
+          scope.x = theta
+          const r = s.fn(scope)
+          pts.push([theta, Number.isFinite(r) ? r : NaN])
+        }
+        return pts
+      })
+
+      const vectors = compiledVectors.map((v) => {
+        const mag = v.magFn(scope)
+        const angRaw = v.angFn(scope)
+        const rad = v.unit === 'deg' ? (angRaw * Math.PI) / 180 : angRaw
+        return { ...v, mag: Number.isFinite(mag) ? mag : 0, rad: Number.isFinite(rad) ? rad : 0, deg: v.unit === 'deg' ? angRaw : (angRaw * 180) / Math.PI }
+      })
+
+      let rMax = Number.isFinite(Number(spec.rMax)) && Number(spec.rMax) > 0 ? Number(spec.rMax) : 0
+      if (!rMax) {
+        let peak = 0
+        for (let c = 0; c < rawCurves.length; c++) {
+          for (let i = 0; i < rawCurves[c].length; i++) {
+            const rv = Math.abs(rawCurves[c][i][1])
+            if (Number.isFinite(rv) && rv > peak) peak = rv
+          }
+        }
+        for (let i = 0; i < vectors.length; i++) {
+          const mv = Math.abs(vectors[i].mag)
+          if (Number.isFinite(mv) && mv > peak) peak = mv
+        }
+        rMax = peak > 1e-9 ? peak * 1.08 : 1
+      }
+      return { rawCurves, vectors, rMax }
+    }, [compiledSeries, compiledVectors, hiddenSeries, values, samples, tMin, tMax, spec.rMax])
+
+    const cx = width / 2
+    const cy = size / 2
+    const radius = Math.max(60, size / 2 - 32)
+
+    const mapRadius = (r) => {
+      if (dbScale) {
+        const norm = Math.abs(r) / (computed.rMax || 1)
+        const db = 20 * Math.log10(Math.max(norm, 1e-6))
+        const clamped = Math.max(dbFloor, Math.min(0, db))
+        return ((clamped - dbFloor) / (0 - dbFloor)) * radius
+      }
+      return Math.min(radius * 1.05, (Math.max(0, r) / (computed.rMax || 1)) * radius)
+    }
+
+    useEffect(() => {
+      const canvas = canvasRef.current
+      if (!canvas || typeof window === 'undefined') return
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
+      canvas.width = Math.round(width * dpr)
+      canvas.height = Math.round(size * dpr)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.scale(dpr, dpr)
+
+      ctx.fillStyle = theme.bg
+      ctx.fillRect(0, 0, width, size)
+
+      const isDark = theme.scheme === 'dark'
+      const ringColor = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.1)'
+      const spokeColor = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.07)'
+      ctx.font = `11px ${theme.mono}`
+
+      // Concentric rings
+      const rings = 4
+      for (let i = 1; i <= rings; i++) {
+        const rr = (i / rings) * radius
+        ctx.strokeStyle = ringColor
+        ctx.lineWidth = i === rings ? 1.3 : 1
+        ctx.beginPath()
+        ctx.arc(cx, cy, rr, 0, Math.PI * 2)
+        ctx.stroke()
+
+        const label = dbScale
+          ? `${Math.round(dbFloor + (i / rings) * (0 - dbFloor))}dB`
+          : formatNumber((i / rings) * computed.rMax)
+        ctx.fillStyle = theme.muted
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'bottom'
+        ctx.fillText(label, cx + 4, cy - rr + 12)
+      }
+
+      // Angle spokes every 30 deg
+      for (let deg = 0; deg < 360; deg += 30) {
+        const rad = (deg * Math.PI) / 180
+        const ex = cx + Math.cos(rad) * radius
+        const ey = cy - Math.sin(rad) * radius
+        ctx.strokeStyle = deg % 90 === 0 ? ringColor : spokeColor
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.moveTo(cx, cy)
+        ctx.lineTo(ex, ey)
+        ctx.stroke()
+
+        const lx = cx + Math.cos(rad) * (radius + 16)
+        const ly = cy - Math.sin(rad) * (radius + 16)
+        ctx.fillStyle = theme.muted
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(`${deg}°`, lx, ly)
+      }
+
+      // Draw polar curves
+      for (let sIdx = 0; sIdx < compiledSeries.length; sIdx++) {
+        const s = compiledSeries[sIdx]
+        const pts = computed.rawCurves[sIdx]
+        if (!pts || pts.length === 0) continue
+
+        const drawPath = () => {
+          ctx.beginPath()
+          let started = false
+          for (let i = 0; i < pts.length; i++) {
+            const [theta, rRaw] = pts[i]
+            if (!Number.isFinite(rRaw)) {
+              started = false
+              continue
+            }
+            // Handle negative r by flipping angle by pi (standard math polar convention)
+            const effTheta = rRaw < 0 ? theta + Math.PI : theta
+            const rr = mapRadius(Math.abs(rRaw))
+            const px = cx + Math.cos(effTheta) * rr
+            const py = cy - Math.sin(effTheta) * rr
+            if (!started) {
+              ctx.moveTo(px, py)
+              started = true
+            } else {
+              ctx.lineTo(px, py)
+            }
+          }
+        }
+
+        if (s.style === 'area') {
+          drawPath()
+          ctx.fillStyle = hexOrColorAlpha(s.color, isDark ? 0.22 : 0.16)
+          ctx.fill()
+        }
+        drawPath()
+        ctx.strokeStyle = s.color
+        ctx.lineWidth = s.style === 'dashed' ? 1.6 : 2.1
+        ctx.setLineDash(s.style === 'dashed' ? [6, 4] : [])
+        ctx.stroke()
+        ctx.setLineDash([])
+      }
+
+      // Draw phasor vectors
+      for (let i = 0; i < computed.vectors.length; i++) {
+        const v = computed.vectors[i]
+        const rr = mapRadius(Math.abs(v.mag))
+        const effRad = v.mag < 0 ? v.rad + Math.PI : v.rad
+        const ex = cx + Math.cos(effRad) * rr
+        const ey = cy - Math.sin(effRad) * rr
+        ctx.strokeStyle = v.color
+        ctx.fillStyle = v.color
+        ctx.lineWidth = 2.4
+        ctx.beginPath()
+        ctx.moveTo(cx, cy)
+        ctx.lineTo(ex, ey)
+        ctx.stroke()
+
+        // Arrow head
+        const headLen = 9
+        const angle = Math.atan2(ey - cy, ex - cx)
+        ctx.beginPath()
+        ctx.moveTo(ex, ey)
+        ctx.lineTo(ex - headLen * Math.cos(angle - Math.PI / 7), ey - headLen * Math.sin(angle - Math.PI / 7))
+        ctx.lineTo(ex - headLen * Math.cos(angle + Math.PI / 7), ey - headLen * Math.sin(angle + Math.PI / 7))
+        ctx.closePath()
+        ctx.fill()
+
+        ctx.font = `600 11px ${theme.mono}`
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(`${v.label} (${formatNumber(v.mag)}∠${formatNumber(v.deg, 1)}°)`, ex + 6, ey - 6)
+      }
+
+      // Hover ray
+      if (hoverPolar) {
+        const ex = cx + Math.cos(hoverPolar.rad) * radius
+        const ey = cy - Math.sin(hoverPolar.rad) * radius
+        ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.38)' : 'rgba(0,0,0,0.32)'
+        ctx.lineWidth = 1
+        ctx.setLineDash([4, 3])
+        ctx.beginPath()
+        ctx.moveTo(cx, cy)
+        ctx.lineTo(ex, ey)
+        ctx.stroke()
+        ctx.setLineDash([])
+      }
+    }, [width, size, theme, computed, compiledSeries, hoverPolar, dbScale, cx, cy, radius])
+
+    const onMouseMove = (e) => {
+      const rect = e.currentTarget.getBoundingClientRect()
+      const dx = e.clientX - rect.left - cx
+      const dy = cy - (e.clientY - rect.top)
+      const dist = Math.hypot(dx, dy)
+      if (dist > radius + 10) {
+        setHoverPolar(null)
+        return
+      }
+      let rad = Math.atan2(dy, dx)
+      if (rad < 0) rad += Math.PI * 2
+      const deg = (rad * 180) / Math.PI
+      const rVal = (dist / radius) * computed.rMax
+      setHoverPolar({ rad, deg, rVal })
+    }
+
+    return h('div', { className: 'dsh-w-body', ref: wrapRef },
+      h(ParamSliders, {
+        params,
+        values,
+        onChange: (k, v) => setValues((prev) => ({ ...prev, [k]: v })),
+      }),
+      h('div', { className: 'dsh-w-canvas-wrap' },
+        h('canvas', {
+          ref: canvasRef,
+          className: 'dsh-w-canvas',
+          style: { width: `${width}px`, height: `${size}px` },
+          onMouseMove,
+          onMouseLeave: () => setHoverPolar(null),
+        }),
+        hoverPolar ? h('div', { className: 'dsh-w-tooltip' },
+          h('span', { className: 'dsh-w-tooltip-x' }, `θ = ${formatNumber(hoverPolar.deg, 1)}°`),
+          h('span', { className: 'dsh-w-tooltip-item' }, `r = ${formatNumber(hoverPolar.rVal)}`),
+        ) : null,
+      ),
+      compiledSeries.length > 0 ? h('div', { className: 'dsh-w-legend' },
+        compiledSeries.map((s) => h('button', {
+          key: s.idx,
+          type: 'button',
+          className: 'dsh-w-legend-btn',
+          'data-hidden': hiddenSeries[s.idx] ? 'true' : 'false',
+          onClick: () => setHiddenSeries((prev) => ({ ...prev, [s.idx]: !prev[s.idx] })),
+        },
+          h('span', { className: 'dsh-w-legend-swatch', style: { backgroundColor: s.color } }),
+          s.label,
+        )),
+      ) : null,
+      h(MetricsBar, { metrics: spec.metrics, scope: values }),
+    )
+  }
+
+  /* ------------------------------------------------------------------------
+   * 3. CHART WIDGET (Bar / Line / Pie-Donut / Scatter, slider-reactive)
+   * ------------------------------------------------------------------------ */
+  function ChartWidget({ spec, theme, fullHeight }) {
+    const params = useMemo(() => normalizeParams(spec.params), [spec.params])
+    const [values, setValues] = useState(() => initialParamMap(params))
+    const [hoverIdx, setHoverIdx] = useState(null)
+    const wrapRef = useRef(null)
+    const canvasRef = useRef(null)
+    const width = useMeasuredWidth(wrapRef, 560)
+    const height = fullHeight ? 380 : 270
+    const palette = useMemo(() => seriesPalette(theme), [theme])
+    const chartType = spec.chartType || 'bar'
+    const labels = Array.isArray(spec.labels) ? spec.labels.map(String) : []
+
+    const datasets = useMemo(() => {
+      const list = Array.isArray(spec.datasets) ? spec.datasets : []
+      return list.map((ds, idx) => {
+        let vals = []
+        if (Array.isArray(ds.valueExprs)) {
+          vals = ds.valueExprs.map((ex) => {
+            try { return compileMathExpression(ex)(values) } catch { return 0 }
+          })
+        } else if (Array.isArray(ds.values)) {
+          vals = ds.values.map((v) => Number(v) || 0)
+        }
+        return {
+          label: typeof ds.label === 'string' ? ds.label : `系列 ${idx + 1}`,
+          color: typeof ds.color === 'string' && ds.color.trim() ? ds.color : palette[idx % palette.length],
+          values: vals,
+          points: Array.isArray(ds.points) ? ds.points : null,
+        }
+      })
+    }, [spec.datasets, values, palette])
+
+    useEffect(() => {
+      const canvas = canvasRef.current
+      if (!canvas || typeof window === 'undefined') return
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
+      canvas.width = Math.round(width * dpr)
+      canvas.height = Math.round(height * dpr)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.scale(dpr, dpr)
+
+      ctx.fillStyle = theme.bg
+      ctx.fillRect(0, 0, width, height)
+
+      const isDark = theme.scheme === 'dark'
+      const gridColor = isDark ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.08)'
+      ctx.font = `11px ${theme.mono}`
+
+      if (chartType === 'pie') {
+        const vals = datasets[0] ? datasets[0].values : []
+        const total = vals.reduce((acc, v) => acc + Math.max(0, v), 0) || 1
+        const cx = width * 0.36
+        const cy = height / 2
+        const outerR = Math.min(cx - 20, cy - 18)
+        const innerR = outerR * 0.54
+        let start = -Math.PI / 2
+
+        for (let i = 0; i < vals.length; i++) {
+          const slice = (Math.max(0, vals[i]) / total) * Math.PI * 2
+          const end = start + slice
+          ctx.fillStyle = palette[i % palette.length]
+          ctx.beginPath()
+          ctx.arc(cx, cy, hoverIdx === i ? outerR + 5 : outerR, start, end)
+          ctx.arc(cx, cy, innerR, end, start, true)
+          ctx.closePath()
+          ctx.fill()
+          start = end
+        }
+
+        ctx.fillStyle = theme.text
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.font = `600 14px ${theme.mono}`
+        const centerMain = hoverIdx !== null && vals[hoverIdx] !== undefined
+          ? `${formatNumber((vals[hoverIdx] / total) * 100, 1)}%`
+          : formatNumber(total)
+        ctx.fillText(centerMain, cx, cy - 6)
+        ctx.fillStyle = theme.muted
+        ctx.font = `11px ${theme.font}`
+        ctx.fillText(hoverIdx !== null ? (labels[hoverIdx] || '') : '总计', cx, cy + 12)
+
+        // Right-hand legend list
+        const lx = width * 0.64
+        let ly = Math.max(24, cy - (vals.length * 22) / 2)
+        ctx.textAlign = 'left'
+        for (let i = 0; i < vals.length; i++) {
+          const pct = (Math.max(0, vals[i]) / total) * 100
+          ctx.fillStyle = palette[i % palette.length]
+          ctx.fillRect(lx, ly - 5, 10, 10)
+          ctx.fillStyle = theme.text
+          ctx.fillText(`${labels[i] || `项 ${i + 1}`}  ${formatNumber(vals[i])} (${formatNumber(pct, 1)}%)`, lx + 16, ly)
+          ly += 22
+        }
+        return
+      }
+
+      const padL = 52
+      const padR = 18
+      const padT = 18
+      const padB = 34
+      const plotW = Math.max(80, width - padL - padR)
+      const plotH = Math.max(80, height - padT - padB)
+
+      if (chartType === 'scatter') {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+        for (let d = 0; d < datasets.length; d++) {
+          const pts = datasets[d].points || []
+          for (let i = 0; i < pts.length; i++) {
+            const x = Number(pts[i][0])
+            const y = Number(pts[i][1])
+            if (Number.isFinite(x) && Number.isFinite(y)) {
+              if (x < minX) minX = x
+              if (x > maxX) maxX = x
+              if (y < minY) minY = y
+              if (y > maxY) maxY = y
+            }
+          }
+        }
+        if (!Number.isFinite(minX)) { minX = 0; maxX = 10; minY = 0; maxY = 10 }
+        const dx = (maxX - minX) || 1
+        const dy = (maxY - minY) || 1
+        minX -= dx * 0.08; maxX += dx * 0.08
+        minY -= dy * 0.1; maxY += dy * 0.1
+
+        for (let i = 0; i <= 4; i++) {
+          const py = padT + (i / 4) * plotH
+          ctx.strokeStyle = gridColor
+          ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(padL + plotW, py); ctx.stroke()
+          ctx.fillStyle = theme.muted; ctx.textAlign = 'right'; ctx.textBaseline = 'middle'
+          ctx.fillText(formatNumber(maxY - (i / 4) * (maxY - minY)), padL - 7, py)
+        }
+        for (let d = 0; d < datasets.length; d++) {
+          ctx.fillStyle = datasets[d].color
+          const pts = datasets[d].points || []
+          for (let i = 0; i < pts.length; i++) {
+            const px = padL + ((Number(pts[i][0]) - minX) / (maxX - minX)) * plotW
+            const py = padT + (1 - (Number(pts[i][1]) - minY) / (maxY - minY)) * plotH
+            ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 2); ctx.fill()
+          }
+        }
+        return
+      }
+
+      // Bar & Line charts
+      let lo = 0
+      let hi = -Infinity
+      for (let d = 0; d < datasets.length; d++) {
+        for (let i = 0; i < datasets[d].values.length; i++) {
+          const v = datasets[d].values[i]
+          if (v < lo) lo = v
+          if (v > hi) hi = v
+        }
+      }
+      if (!Number.isFinite(hi) || hi === lo) hi = lo + 10
+      const range = hi - lo
+      hi += range * 0.12
+      if (lo < 0) lo -= range * 0.08
+
+      const mapY = (v) => padT + (1 - (v - lo) / (hi - lo || 1)) * plotH
+      const count = Math.max(labels.length, ...datasets.map((d) => d.values.length), 1)
+
+      // Horizontal grid
+      ctx.textAlign = 'right'
+      ctx.textBaseline = 'middle'
+      for (let i = 0; i <= 4; i++) {
+        const yv = lo + (i / 4) * (hi - lo)
+        const py = mapY(yv)
+        ctx.strokeStyle = gridColor
+        ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(padL + plotW, py); ctx.stroke()
+        ctx.fillStyle = theme.muted
+        ctx.fillText(formatNumber(yv), padL - 7, py)
+      }
+
+      // X labels
+      const slotW = plotW / count
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'top'
+      ctx.fillStyle = theme.muted
+      for (let i = 0; i < count; i++) {
+        const cx = padL + (i + 0.5) * slotW
+        if (labels[i]) ctx.fillText(labels[i].slice(0, 14), cx, padT + plotH + 8)
+      }
+
+      if (chartType === 'bar') {
+        const dsCount = Math.max(datasets.length, 1)
+        const groupW = slotW * 0.72
+        const barW = Math.max(6, groupW / dsCount - 3)
+        const zeroY = mapY(0)
+        for (let i = 0; i < count; i++) {
+          const groupLeft = padL + i * slotW + (slotW - groupW) / 2
+          for (let d = 0; d < datasets.length; d++) {
+            const v = datasets[d].values[i] || 0
+            const bx = groupLeft + d * (groupW / dsCount)
+            const by = mapY(v)
+            ctx.fillStyle = hoverIdx === i ? datasets[d].color : hexOrColorAlpha(datasets[d].color, 0.86)
+            const top = Math.min(by, zeroY)
+            const hBar = Math.max(2, Math.abs(zeroY - by))
+            ctx.fillRect(bx, top, barW, hBar)
+          }
+        }
+      } else {
+        for (let d = 0; d < datasets.length; d++) {
+          const ds = datasets[d]
+          ctx.strokeStyle = ds.color
+          ctx.lineWidth = 2.2
+          ctx.beginPath()
+          for (let i = 0; i < ds.values.length; i++) {
+            const px = padL + (i + 0.5) * slotW
+            const py = mapY(ds.values[i])
+            if (i === 0) ctx.moveTo(px, py)
+            else ctx.lineTo(px, py)
+          }
+          ctx.stroke()
+          ctx.fillStyle = ds.color
+          for (let i = 0; i < ds.values.length; i++) {
+            const px = padL + (i + 0.5) * slotW
+            const py = mapY(ds.values[i])
+            ctx.beginPath(); ctx.arc(px, py, hoverIdx === i ? 5 : 3.5, 0, Math.PI * 2); ctx.fill()
+          }
+        }
+      }
+    }, [width, height, theme, chartType, datasets, labels, palette, hoverIdx])
+
+    const onMouseMove = (e) => {
+      const rect = e.currentTarget.getBoundingClientRect()
+      const rx = e.clientX - rect.left
+      const ry = e.clientY - rect.top
+      if (chartType === 'pie') {
+        const vals = datasets[0] ? datasets[0].values : []
+        const total = vals.reduce((a, b) => a + Math.max(0, b), 0) || 1
+        const cx = width * 0.36
+        const cy = height / 2
+        const dist = Math.hypot(rx - cx, ry - cy)
+        const outerR = Math.min(cx - 20, cy - 18)
+        if (dist > outerR + 8 || dist < outerR * 0.45) { setHoverIdx(null); return }
+        let ang = Math.atan2(ry - cy, rx - cx) + Math.PI / 2
+        if (ang < 0) ang += Math.PI * 2
+        let acc = 0
+        for (let i = 0; i < vals.length; i++) {
+          acc += (Math.max(0, vals[i]) / total) * Math.PI * 2
+          if (ang <= acc) { setHoverIdx(i); return }
+        }
+        return
+      }
+      const padL = 52
+      const plotW = Math.max(80, width - padL - 18)
+      const count = Math.max(labels.length, ...datasets.map((d) => d.values.length), 1)
+      if (rx < padL || rx > padL + plotW) { setHoverIdx(null); return }
+      const idx = Math.floor(((rx - padL) / plotW) * count)
+      setHoverIdx(idx >= 0 && idx < count ? idx : null)
+    }
+
+    return h('div', { className: 'dsh-w-body', ref: wrapRef },
+      h(ParamSliders, {
+        params,
+        values,
+        onChange: (k, v) => setValues((prev) => ({ ...prev, [k]: v })),
+      }),
+      h('div', { className: 'dsh-w-canvas-wrap' },
+        h('canvas', {
+          ref: canvasRef,
+          className: 'dsh-w-canvas',
+          style: { width: `${width}px`, height: `${height}px` },
+          onMouseMove,
+          onMouseLeave: () => setHoverIdx(null),
+        }),
+        hoverIdx !== null && chartType !== 'pie' && chartType !== 'scatter' ? h('div', { className: 'dsh-w-tooltip' },
+          h('span', { className: 'dsh-w-tooltip-x' }, labels[hoverIdx] || `#${hoverIdx + 1}`),
+          datasets.map((ds, i) => h('span', { key: i, className: 'dsh-w-tooltip-item' },
+            h('span', { className: 'dsh-w-legend-swatch', style: { backgroundColor: ds.color } }),
+            `${ds.label}: ${formatNumber(ds.values[hoverIdx])}`,
+          )),
+        ) : null,
+      ),
+      datasets.length > 1 && chartType !== 'pie' ? h('div', { className: 'dsh-w-legend' },
+        datasets.map((ds, i) => h('span', { key: i, className: 'dsh-w-legend-static' },
+          h('span', { className: 'dsh-w-legend-swatch', style: { backgroundColor: ds.color } }),
+          ds.label,
+        )),
+      ) : null,
+    )
+  }
+
+  /* ------------------------------------------------------------------------
+   * 4. CALCULATOR WIDGET (Interactive Formula Calculator & KPI Cards)
+   * ------------------------------------------------------------------------ */
+  function CalculatorWidget({ spec }) {
+    const params = useMemo(() => normalizeParams(spec.params), [spec.params])
+    const [values, setValues] = useState(() => initialParamMap(params))
+
+    const outputs = useMemo(() => {
+      const list = Array.isArray(spec.outputs) ? spec.outputs : []
+      return list.map((o, idx) => {
+        let fn = () => NaN
+        try { fn = compileMathExpression(o.expr !== undefined ? o.expr : o.value) } catch {}
+        return {
+          idx,
+          label: typeof o.label === 'string' ? o.label : `结果 ${idx + 1}`,
+          unit: typeof o.unit === 'string' ? o.unit : '',
+          precision: typeof o.precision === 'number' ? o.precision : undefined,
+          highlight: Boolean(o.highlight),
+          note: typeof o.note === 'string' ? o.note : '',
+          fn,
+        }
+      })
+    }, [spec.outputs])
+
+    return h('div', { className: 'dsh-w-body' },
+      h(ParamSliders, {
+        params,
+        values,
+        editable: true,
+        onChange: (k, v) => setValues((prev) => ({ ...prev, [k]: v })),
+      }),
+      h('div', { className: 'dsh-w-kpi-grid' },
+        outputs.map((o) => {
+          const val = o.fn(values)
+          return h('div', {
+            key: o.idx,
+            className: 'dsh-w-kpi-card',
+            'data-highlight': o.highlight ? 'true' : 'false',
+          },
+            h('div', { className: 'dsh-w-kpi-label' }, o.label),
+            h('div', { className: 'dsh-w-kpi-value' },
+              formatNumber(val, o.precision),
+              o.unit ? h('span', { className: 'dsh-w-kpi-unit' }, ` ${o.unit}`) : null,
+            ),
+            o.note ? h('div', { className: 'dsh-w-kpi-note' }, o.note) : null,
+          )
+        }),
+      ),
+    )
+  }
+
+  /* ------------------------------------------------------------------------
+   * 5. QUIZ WIDGET (Interactive Study Quiz with Instant Feedback)
+   * ------------------------------------------------------------------------ */
+  function QuizWidget({ spec }) {
+    const questions = Array.isArray(spec.questions) ? spec.questions : []
+    const [answers, setAnswers] = useState(() => ({}))
+
+    const answeredCount = Object.keys(answers).length
+    const correctCount = questions.reduce((acc, q, idx) => (answers[idx] === q.answer ? acc + 1 : acc), 0)
+
+    return h('div', { className: 'dsh-w-body' },
+      h('div', { className: 'dsh-w-quiz-bar' },
+        h('span', null, `进度 ${answeredCount} / ${questions.length}`),
+        h('span', { className: 'dsh-w-quiz-score' }, `正确 ${correctCount} / ${answeredCount}`),
+      ),
+      h('div', { className: 'dsh-w-quiz-list' },
+        questions.map((q, qIdx) => {
+          const picked = answers[qIdx]
+          const hasPicked = picked !== undefined
+          const opts = Array.isArray(q.options) ? q.options : []
+          return h('div', { key: qIdx, className: 'dsh-w-quiz-item' },
+            h('div', { className: 'dsh-w-quiz-q' }, `${qIdx + 1}. ${q.question}`),
+            h('div', { className: 'dsh-w-quiz-opts' },
+              opts.map((opt, oIdx) => {
+                let state = 'idle'
+                if (hasPicked) {
+                  if (oIdx === q.answer) state = 'correct'
+                  else if (oIdx === picked) state = 'wrong'
+                }
+                return h('button', {
+                  key: oIdx,
+                  type: 'button',
+                  className: 'dsh-w-quiz-opt',
+                  'data-state': state,
+                  disabled: hasPicked,
+                  onClick: () => setAnswers((prev) => ({ ...prev, [qIdx]: oIdx })),
+                }, `${String.fromCharCode(65 + oIdx)}. ${opt}`)
+              }),
+            ),
+            hasPicked && q.explanation ? h('div', {
+              className: 'dsh-w-quiz-exp',
+              'data-correct': picked === q.answer ? 'true' : 'false',
+            }, q.explanation) : null,
+          )
+        }),
+      ),
+    )
+  }
+
+  /* ------------------------------------------------------------------------
+   * 6. FLASHCARDS WIDGET (Flip Deck + Mastery Tracking)
+   * ------------------------------------------------------------------------ */
+  function FlashcardsWidget({ spec }) {
+    const initialCards = Array.isArray(spec.cards) ? spec.cards : []
+    const [order, setOrder] = useState(() => initialCards.map((_, i) => i))
+    const [pos, setPos] = useState(0)
+    const [flipped, setFlipped] = useState(false)
+    const [mastered, setMastered] = useState(() => ({}))
+
+    if (initialCards.length === 0) return h('div', { className: 'dsh-w-body' }, '暂无卡片内容')
+    const cardIdx = order[pos] !== undefined ? order[pos] : 0
+    const card = initialCards[cardIdx] || {}
+    const masteredCount = Object.values(mastered).filter(Boolean).length
+
+    const go = (delta) => {
+      setFlipped(false)
+      setPos((p) => (p + delta + order.length) % order.length)
+    }
+
+    const shuffle = () => {
+      const next = [...order]
+      for (let i = next.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1))
+        const tmp = next[i]; next[i] = next[j]; next[j] = tmp
+      }
+      setOrder(next)
+      setPos(0)
+      setFlipped(false)
+    }
+
+    return h('div', { className: 'dsh-w-body' },
+      h('div', { className: 'dsh-w-quiz-bar' },
+        h('span', null, `卡片 ${pos + 1} / ${order.length}${card.tag ? ` · ${card.tag}` : ''}`),
+        h('span', { className: 'dsh-w-quiz-score' }, `已掌握 ${masteredCount} / ${initialCards.length}`),
+      ),
+      h('div', {
+        className: 'dsh-w-flashcard',
+        'data-flipped': flipped ? 'true' : 'false',
+        onClick: () => setFlipped((f) => !f),
+        role: 'button',
+        tabIndex: 0,
+      },
+        h('div', { className: 'dsh-w-flashcard-side' }, flipped ? '答案 / 解析（点击翻回）' : '问题 / 概念（点击翻转）'),
+        h('div', { className: 'dsh-w-flashcard-text' }, flipped ? (card.back || '') : (card.front || '')),
+      ),
+      h('div', { className: 'dsh-w-flash-controls' },
+        h('button', { type: 'button', className: 'dsh-widget-btn', onClick: () => go(-1) }, '← 上一张'),
+        h('button', { type: 'button', className: 'dsh-widget-btn', onClick: () => setFlipped((f) => !f) }, '翻转'),
+        h('button', {
+          type: 'button',
+          className: 'dsh-widget-btn',
+          'data-active': mastered[cardIdx] ? 'true' : 'false',
+          onClick: () => setMastered((prev) => ({ ...prev, [cardIdx]: !prev[cardIdx] })),
+        }, mastered[cardIdx] ? '✓ 已掌握' : '标记已掌握'),
+        h('button', { type: 'button', className: 'dsh-widget-btn', onClick: shuffle }, '洗牌'),
+        h('button', { type: 'button', className: 'dsh-widget-btn', onClick: () => go(1) }, '下一张 →'),
+      ),
+    )
+  }
+
+  /* ------------------------------------------------------------------------
+   * 7. TIMELINE WIDGET (Interactive Chronological / Protocol Stepper)
+   * ------------------------------------------------------------------------ */
+  function TimelineWidget({ spec }) {
+    const items = Array.isArray(spec.items) ? spec.items : []
+    const [active, setActive] = useState(0)
+
+    if (items.length === 0) return h('div', { className: 'dsh-w-body' }, '暂无时间线节点')
+    const cur = items[Math.min(active, items.length - 1)]
+
+    return h('div', { className: 'dsh-w-body' },
+      h('div', { className: 'dsh-w-timeline-rail' },
+        items.map((it, idx) => h('button', {
+          key: idx,
+          type: 'button',
+          className: 'dsh-w-timeline-node',
+          'data-active': idx === active ? 'true' : 'false',
+          onClick: () => setActive(idx),
+        },
+          h('span', { className: 'dsh-w-timeline-time' }, it.time || `#${idx + 1}`),
+          h('span', { className: 'dsh-w-timeline-title' }, it.title || ''),
+        )),
+      ),
+      h('div', { className: 'dsh-w-timeline-detail' },
+        h('div', { className: 'dsh-w-timeline-detail-head' },
+          h('strong', null, `${cur.time ? cur.time + ' · ' : ''}${cur.title || ''}`),
+          cur.tag ? h('span', { className: 'dsh-widget-badge' }, cur.tag) : null,
+        ),
+        cur.summary ? h('div', { className: 'dsh-w-timeline-summary' }, cur.summary) : null,
+        cur.detail ? h('div', { className: 'dsh-w-timeline-text' }, cur.detail) : null,
+        h('div', { className: 'dsh-w-flash-controls' },
+          h('button', {
+            type: 'button',
+            className: 'dsh-widget-btn',
+            disabled: active <= 0,
+            onClick: () => setActive((i) => Math.max(0, i - 1)),
+          }, '← 上一步'),
+          h('span', { className: 'dsh-widget-trace-hint' }, `${active + 1} / ${items.length}`),
+          h('button', {
+            type: 'button',
+            className: 'dsh-widget-btn',
+            disabled: active >= items.length - 1,
+            onClick: () => setActive((i) => Math.min(items.length - 1, i + 1)),
+          }, '下一步 →'),
+        ),
+      ),
+    )
+  }
+
+  /* ------------------------------------------------------------------------
+   * 8. COMPARE WIDGET (Searchable, Sortable Comparison Matrix)
+   * ------------------------------------------------------------------------ */
+  function CompareWidget({ spec }) {
+    const columns = Array.isArray(spec.columns) ? spec.columns.map(String) : []
+    const rawRows = Array.isArray(spec.rows) ? spec.rows : []
+    const highlightCol = typeof spec.highlightCol === 'number' ? spec.highlightCol : -1
+    const [query, setQuery] = useState('')
+    const [sortCol, setSortCol] = useState(-1)
+    const [sortAsc, setSortAsc] = useState(true)
+
+    const visibleRows = useMemo(() => {
+      const q = query.trim().toLowerCase()
+      const filtered = q
+        ? rawRows.filter((r) => Array.isArray(r) && r.some((cell) => String(cell).toLowerCase().includes(q)))
+        : rawRows
+      if (sortCol < 0) return filtered
+      return [...filtered].sort((a, b) => {
+        const av = a[sortCol] !== undefined ? String(a[sortCol]) : ''
+        const bv = b[sortCol] !== undefined ? String(b[sortCol]) : ''
+        const an = Number(av.replace(/[^\d.+-]/g, ''))
+        const bn = Number(bv.replace(/[^\d.+-]/g, ''))
+        const cmp = (Number.isFinite(an) && Number.isFinite(bn) && av.match(/\d/) && bv.match(/\d/))
+          ? an - bn
+          : av.localeCompare(bv, 'zh-CN')
+        return sortAsc ? cmp : -cmp
+      })
+    }, [rawRows, query, sortCol, sortAsc])
+
+    const toggleSort = (colIdx) => {
+      if (sortCol === colIdx) setSortAsc((v) => !v)
+      else { setSortCol(colIdx); setSortAsc(true) }
+    }
+
+    return h('div', { className: 'dsh-w-body' },
+      rawRows.length > 3 ? h('div', { className: 'dsh-w-compare-bar' },
+        h('input', {
+          type: 'search',
+          className: 'dsh-w-search',
+          placeholder: '按关键词筛选对比项…',
+          value: query,
+          onChange: (e) => setQuery(e.target.value),
+        }),
+      ) : null,
+      h('div', { className: 'dsh-w-table-wrap' },
+        h('table', { className: 'dsh-w-table' },
+          h('thead', null,
+            h('tr', null,
+              columns.map((col, cIdx) => h('th', {
+                key: cIdx,
+                'data-highlight': cIdx === highlightCol ? 'true' : 'false',
+                onClick: () => toggleSort(cIdx),
+                title: '点击按此列排序',
+              }, `${col}${sortCol === cIdx ? (sortAsc ? ' ↑' : ' ↓') : ''}`)),
+            ),
+          ),
+          h('tbody', null,
+            visibleRows.map((row, rIdx) => h('tr', { key: rIdx },
+              columns.map((_, cIdx) => h('td', {
+                key: cIdx,
+                'data-highlight': cIdx === highlightCol ? 'true' : 'false',
+              }, row && row[cIdx] !== undefined ? String(row[cIdx]) : '')),
+            )),
+          ),
+        ),
+      ),
+      spec.notes ? h('div', { className: 'dsh-w-compare-notes' }, String(spec.notes)) : null,
+    )
+  }
+
+  function renderDeclarativeBody(spec, theme, resetKey, fullHeight) {
+    if (!spec || typeof spec !== 'object') return null
+    const props = { key: resetKey, spec, theme, fullHeight }
+    switch (spec.type) {
+      case 'plot': return h(PlotWidget, props)
+      case 'polar': return h(PolarWidget, props)
+      case 'chart': return h(ChartWidget, props)
+      case 'calculator': return h(CalculatorWidget, props)
+      case 'quiz': return h(QuizWidget, props)
+      case 'flashcards': return h(FlashcardsWidget, props)
+      case 'timeline': return h(TimelineWidget, props)
+      case 'compare': return h(CompareWidget, props)
+      default: return null
+    }
+  }
+
+  return { renderDeclarativeBody, SUPPORTED_WIDGET_TYPES }
+}

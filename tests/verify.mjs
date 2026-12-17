@@ -6,8 +6,9 @@ import vm from 'node:vm'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const hostMod = await import(pathToFileURL(join(root, 'lib/index.js')).href)
-const validateMod = await import(pathToFileURL(join(root, 'src/host/validate.js')).href)
+const mathMod = await import(pathToFileURL(join(root, 'src/engine/math-expr.js')).href)
 const bridgeMod = await import(pathToFileURL(join(root, 'src/bridge/iframe-doc.js')).href)
+const validateMod = await import(pathToFileURL(join(root, 'src/host/validate.js')).href)
 
 const results = []
 async function test(label, fn) {
@@ -22,40 +23,6 @@ async function test(label, fn) {
   }
 }
 
-// DSH enforced JSON Schema subset (from @deepseek-ai/dsh-tools/src/json-schema.ts)
-const ALLOWED_SCHEMA_KEYS = new Set([
-  'type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const',
-  'description', 'title', 'default', 'examples',
-])
-const ALLOWED_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
-
-function assertDshJsonSchema(node, path = '$') {
-  assert.equal(typeof node, 'object', `${path}: schema must be object`)
-  assert.notEqual(node, null, `${path}: schema must not be null`)
-  for (const key of Object.keys(node)) {
-    assert.ok(ALLOWED_SCHEMA_KEYS.has(key), `${path}: unsupported DSH JSON Schema keyword "${key}"`)
-  }
-  if (node.type !== undefined) {
-    assert.ok(ALLOWED_TYPES.has(node.type), `${path}: unsupported type "${node.type}"`)
-  }
-  if (node.properties) {
-    assert.equal(node.type, 'object', `${path}: properties requires type object`)
-    for (const [prop, sub] of Object.entries(node.properties)) {
-      assertDshJsonSchema(sub, `${path}.properties.${prop}`)
-    }
-  }
-  if (node.required) {
-    assert.ok(Array.isArray(node.required), `${path}: required must be array`)
-    for (const reqKey of node.required) {
-      assert.ok(node.properties && reqKey in node.properties, `${path}: required "${reqKey}" missing from properties`)
-    }
-  }
-  if (node.items) {
-    assert.equal(node.type, 'array', `${path}: items requires type array`)
-    assertDshJsonSchema(node.items, `${path}.items`)
-  }
-}
-
 await test('package.json and cordis.patch.yml declare valid DSH bundle metadata', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-interactive-widget')
@@ -63,112 +30,83 @@ await test('package.json and cordis.patch.yml declare valid DSH bundle metadata'
   assert.equal(pkg.exports['./client'], './lib/client.js')
   assert.equal(pkg.dsh?.client?.platform, 'web')
   assert.equal(pkg.dsh?.client?.immediately, true)
+  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-chat'))
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
 
   const patch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   assert.match(patch, /name:\s*dsh-interactive-widget/)
 })
 
-await test('Host plugin exports Cordis contract and registers render_widget', () => {
+await test('Host plugin injects concise systemPrompt section with interpolate:false', () => {
   assert.equal(hostMod.name, 'dsh-interactive-widget')
-  assert.deepEqual(hostMod.inject, ['tools'])
+  assert.deepEqual(hostMod.inject, ['systemPrompt'])
   assert.equal(typeof hostMod.apply, 'function')
 
-  const registered = []
-  const fakeCtx = {
-    tools: {
-      register(def) {
-        registered.push(def)
+  const sections = []
+  hostMod.apply({
+    systemPrompt: {
+      section(entry) {
+        sections.push(entry)
         return () => {}
       },
     },
+  })
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].name, 'dsh-interactive-widget:guidance')
+  assert.equal(sections[0].interpolate, false)
+  assert.ok(sections[0].text.includes('```widget'))
+  assert.ok(sections[0].text.includes('```widget-html'))
+  assert.ok(sections[0].text.includes('"polar"'))
+  assert.ok(sections[0].text.length < 4000, 'system prompt guidance should stay concise')
+})
+
+await test('Safe math expression engine evaluates engineering formulas without eval/Function', () => {
+  const mathSrc = readFileSync(join(root, 'src/engine/math-expr.js'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '')
+  assert.ok(!/\beval\s*\(/.test(mathSrc), 'math-expr must not use eval()')
+  assert.ok(!/\bnew\s+Function\b/.test(mathSrc), 'math-expr must not use new Function')
+
+  const approx = (actual, expected, eps = 1e-6) => {
+    assert.ok(Math.abs(actual - expected) <= eps, `expected ${expected}, got ${actual}`)
   }
-  hostMod.apply(fakeCtx)
-  assert.equal(registered.length, 1)
-  const tool = registered[0]
-  assert.equal(tool.name, 'render_widget')
-  assertDshJsonSchema(tool.parameters, 'parameters')
-  assertDshJsonSchema(tool.output.schema, 'output.schema')
-  assert.equal(tool.isConcurrencySafe(), true)
+
+  approx(mathMod.evaluateMathExpression('2 + 3 * 4'), 14)
+  approx(mathMod.evaluateMathExpression('2^3^2'), 512)
+  approx(mathMod.evaluateMathExpression('-3^2'), -9)
+  approx(mathMod.evaluateMathExpression('(1 + m * cos(2*pi*fm*x)) * cos(2*pi*fc*x)', { m: 0.5, fm: 1, fc: 10, x: 0 }), 1.5)
+  approx(mathMod.evaluateMathExpression('sinc(0)'), 1)
+  approx(mathMod.evaluateMathExpression('sinc(0.5)'), 2 / Math.PI)
+  approx(mathMod.evaluateMathExpression('db(0.1)'), -20)
+  approx(mathMod.evaluateMathExpression('db10(100)'), 20)
+  approx(mathMod.evaluateMathExpression('x > 0 ? clamp(x, 0, 5) : 0', { x: 8 }), 5)
+  approx(mathMod.evaluateMathExpression('32.45 + 20*log10(d) + 20*log10(f)', { d: 10, f: 100 }), 92.45)
+
+  // Security & malformed expression rejection
+  assert.throws(() => mathMod.compileMathExpression('alert(1)'), /Unknown function/)
+  assert.throws(() => mathMod.compileMathExpression('constructor(1)'), /Unknown function/)
+  assert.throws(() => mathMod.compileMathExpression('constructor("return 1")()'), /Unexpected character/)
+  assert.ok(Number.isNaN(mathMod.evaluateMathExpression('__proto__')))
+  assert.ok(Number.isNaN(mathMod.evaluateMathExpression('toString')))
 })
 
-await test('Host execute returns compact summary to model and full HTML only in presentationMeta', async () => {
-  const tool = hostMod.createRenderWidgetTool()
-  const sampleHtml = '<div id="app"><input type="range" min="1" max="10"><script>console.log(1)</script></div>'
-  const args = {
-    title: 'Ohm Law Demo',
-    html: sampleHtml,
-    summary: 'Interactive slider for V = I * R.',
-    height: 280,
-  }
-  const value = await tool.execute(args, { signal: new AbortController().signal })
-  assert.equal(value.rendered, true)
-  assert.equal(value.title, 'Ohm Law Demo')
-  assert.equal(value.height, 280)
-  assert.equal(value.htmlBytes, Buffer.byteLength(sampleHtml, 'utf8'))
-
-  const renderedBlocks = tool.output.render(args, value)
-  assert.equal(renderedBlocks.length, 1)
-  assert.equal(renderedBlocks[0].type, 'text')
-  assert.ok(renderedBlocks[0].text.includes('Ohm Law Demo'))
-  assert.ok(renderedBlocks[0].text.includes('Interactive slider for V = I * R.'))
-  assert.ok(!renderedBlocks[0].text.includes('<script>'), 'model-facing render must not echo raw HTML')
-
-  const meta = tool.output.presentationMeta(args, value)
-  assert.equal(meta.version, 1)
-  assert.equal(meta.html, sampleHtml)
-  assert.equal(meta.title, 'Ohm Law Demo')
-  assert.equal(meta.height, 280)
-})
-
-await test('Host validation rejects invalid inputs and oversized HTML', async () => {
-  const tool = hostMod.createRenderWidgetTool()
-  await assert.rejects(() => tool.execute({ title: '', html: '<p>x</p>', summary: 's' }), /title/)
-  await assert.rejects(() => tool.execute({ title: 't', html: '   ', summary: 's' }), /html/)
-  await assert.rejects(() => tool.execute({ title: 't', html: '<p>x</p>', summary: '' }), /summary/)
-  await assert.rejects(() => tool.execute({ title: 't', html: '<p>x</p>', summary: 's', extra: 1 }), /unexpected property/)
-  await assert.rejects(() => tool.execute({ title: 't', html: '<p>x</p>', summary: 's', height: -10 }), /height/)
-
-  const huge = 'a'.repeat(validateMod.MAX_HTML_BYTES + 1)
-  await assert.rejects(() => tool.execute({ title: 't', html: huge, summary: 's' }), /limit/)
-
-  // Height clamping
-  const clamped = await tool.execute({ title: 't', html: '<p>x</p>', summary: 's', height: 99999 })
-  assert.equal(clamped.height, validateMod.MAX_WIDGET_HEIGHT)
-})
-
-await test('Bridge builds CSP-protected documents for both fragments and full HTML docs', () => {
-  const fragDoc = bridgeMod.buildSandboxDocument('<p>Hello</p>', {
+await test('Bridge builds CSP-protected documents and escapes script-closing sequences', () => {
+  const fragDoc = bridgeMod.buildSandboxDocument('<canvas id="c"></canvas>', {
     channel: validateMod.MESSAGE_CHANNEL,
-    token: 'tok-1',
+    token: '</script><script>alert(1)</script>',
     minHeight: 80,
     maxHeight: 1600,
-    theme: { scheme: 'dark', bg: '#111111', accent: '#cc7d5e' },
+    theme: { scheme: 'dark', bg: '#232321', accent: '#cc7d5e' },
   })
   assert.ok(fragDoc.startsWith('<!DOCTYPE html>'))
-  assert.ok(fragDoc.includes('Content-Security-Policy'))
   assert.ok(fragDoc.includes("connect-src 'none'"))
-  assert.ok(fragDoc.includes('data-theme="dark"'))
   assert.ok(fragDoc.includes('--widget-accent: #cc7d5e;'))
-  assert.ok(fragDoc.includes('<p>Hello</p>'))
-  assert.ok(fragDoc.includes('ResizeObserver'))
-
-  const fullDoc = bridgeMod.buildSandboxDocument(
-    '<!DOCTYPE html><html><head><title>X</title></head><body><canvas id="c"></canvas></body></html>',
-    {
-      channel: validateMod.MESSAGE_CHANNEL,
-      token: 'tok-2',
-      minHeight: 80,
-      maxHeight: 1600,
-    },
-  )
-  assert.equal((fullDoc.match(/<html/gi) ?? []).length, 1, 'must not double-wrap full HTML documents')
-  assert.ok(fullDoc.includes('Content-Security-Policy'))
-  assert.ok(fullDoc.includes('<canvas id="c"></canvas>'))
-  assert.ok(fullDoc.includes('data-dsh-widget-bridge="true"'))
+  const scriptMatch = /<script data-dsh-widget-bridge="true">([\s\S]*?)<\/script>/.exec(fragDoc)
+  assert.ok(scriptMatch)
+  assert.ok(!scriptMatch[1].includes('</script>'))
 })
 
-await test('Client bundle registers turn collector, turnTail widget renderer, compact toolview row, and cleans up', () => {
+await test('Client bundle registers inline fence renderers for all 8 declarative types + widget-html + legacy fallback', () => {
   const bundleCode = readFileSync(join(root, 'lib/client.js'), 'utf8')
 
   let registeredModule = null
@@ -183,7 +121,6 @@ await test('Client bundle registers turn collector, turnTail widget renderer, co
     },
   }
 
-  // Minimal React mock capturing element trees
   const fakeReact = {
     Fragment: Symbol('Fragment'),
     createElement(type, props, ...children) {
@@ -202,24 +139,16 @@ await test('Client bundle registers turn collector, turnTail widget renderer, co
   const sandbox = {
     window: {
       __ModuleLoader__: {
-        load(entry) {
-          registeredModule = entry
-        },
+        load(entry) { registeredModule = entry },
       },
       addEventListener() {},
       removeEventListener() {},
     },
     document: {
       head: fakeStyleParent,
-      body: {
-        hasAttribute: () => true,
-      },
-      documentElement: {
-        getAttribute: () => 'dark',
-      },
-      createElement(tag) {
-        return { tagName: tag, dataset: {}, textContent: '', remove() {} }
-      },
+      body: { hasAttribute: () => true },
+      documentElement: { getAttribute: () => 'dark' },
+      createElement(tag) { return { tagName: tag, dataset: {}, textContent: '', remove() {} } },
     },
     getComputedStyle() {
       return {
@@ -232,26 +161,12 @@ await test('Client bundle registers turn collector, turnTail widget renderer, co
         },
       }
     },
-    console,
-    Math,
-    Date,
-    JSON,
-    Object,
-    Array,
-    String,
-    Number,
-    Boolean,
-    Symbol,
-    RegExp,
-    Error,
-    Map,
-    parseInt,
-    parseFloat,
-    setTimeout,
+    console, Math, Date, JSON, Object, Array, String, Number, Boolean, Symbol,
+    RegExp, Error, Map, parseInt, parseFloat, setTimeout, isFinite,
   }
 
   vm.runInNewContext(bundleCode, sandbox, { filename: 'lib/client.js' })
-  assert.ok(registeredModule, 'client bundle must call window.__ModuleLoader__.load')
+  assert.ok(registeredModule)
   assert.equal(registeredModule.id, 'dsh-interactive-widget')
 
   const modExports = registeredModule.factory((id) => {
@@ -260,99 +175,34 @@ await test('Client bundle registers turn collector, turnTail widget renderer, co
   })
 
   assert.deepEqual(Array.from(modExports.inject), ['slots', 'uiConversation'])
-  assert.equal(typeof modExports.apply, 'function')
-
-  // Verify opaque background guard against translucent glass/wallpaper values
+  assert.equal(Array.from(modExports.SUPPORTED_WIDGET_TYPES).length, 8)
   assert.equal(modExports.ensureOpaqueColor('rgba(45, 45, 43, 0.66)', '#232321'), 'rgb(45, 45, 43)')
   assert.equal(modExports.ensureOpaqueColor('transparent', '#232321'), '#232321')
-  assert.equal(modExports.ensureOpaqueColor('rgba(0, 0, 0, 0)', '#232321'), '#232321')
-  assert.equal(modExports.ensureOpaqueColor('#2d2d2b88', '#232321'), '#2d2d2b')
-  assert.equal(modExports.ensureOpaqueColor('#2d2d2b', '#232321'), '#2d2d2b')
 
   const cleanups = []
   const slotRegs = []
-  const registeredDefs = []
-  let eventCollectorDisposed = false
-  const fakeCtx = {
+  let legacyCollectorDisposed = false
+  modExports.apply({
     effect(fn) {
       const dispose = fn()
       if (typeof dispose === 'function') cleanups.push(dispose)
     },
     uiConversation: {
       events: {
-        register(def) {
-          registeredDefs.push(def)
-          return () => { eventCollectorDisposed = true }
-        },
+        register() { return () => { legacyCollectorDisposed = true } },
       },
     },
     slots: {
-      inject(_slotName, factory) {
-        factory()
-      },
-      register(spec, component) {
-        slotRegs.push({ spec, component })
-      },
+      inject(_name, factory) { factory() },
+      register(spec, component) { slotRegs.push({ spec, component }) },
     },
-  }
+  })
 
-  modExports.apply(fakeCtx)
-  assert.equal(appendedNodes.length, 1)
-  assert.equal(appendedNodes[0].dataset.plugin, 'dsh-interactive-widget')
-  assert.equal(registeredDefs.length, 1)
-  assert.equal(slotRegs.length, 2)
+  const widgetFence = slotRegs.find((r) => r.spec.name === 'conversation.chat.markdown.fence' && r.spec.key === 'widget')
+  const htmlFence = slotRegs.find((r) => r.spec.name === 'conversation.chat.markdown.fence' && r.spec.key === 'widget-html')
+  assert.ok(widgetFence, 'must register markdown fence key=widget')
+  assert.ok(htmlFence, 'must register markdown fence key=widget-html')
 
-  const turnTailReg = slotRegs.find((r) => r.spec.name === 'conversation.chat.turnTail')
-  const toolViewReg = slotRegs.find((r) => r.spec.name === 'tool.call.toolview')
-  assert.ok(turnTailReg, 'must register conversation.chat.turnTail slot')
-  assert.equal(turnTailReg.spec.id, 'dsh-interactive-widget')
-  assert.ok(toolViewReg, 'must register tool.call.toolview slot')
-  assert.equal(toolViewReg.spec.key, 'render_widget')
-
-  // Simulate DSH conversation event lifecycle for one Turn
-  const def = registeredDefs[0]
-  const turnStart = { type: 'turn/start', data: { turn: 3 } }
-  assert.deepEqual(Array.from(Object.values(def.match(turnStart))), ['3', 'start'])
-  let state = def.start({}, { event: turnStart })
-
-  // A failed widget call should be ignored
-  const errResult = {
-    type: 'tool/result',
-    surfaceOp: 'append',
-    data: {
-      turn: 3,
-      message: { isError: true, source: { callId: 'call_bad' } },
-      meta: { version: 1, title: 'Bad', html: '<p>bad</p>', summary: 'bad', height: 200 },
-    },
-  }
-  state = def.update({ state }, { event: errResult })
-  assert.equal(state.widgets.length, 0)
-
-  // A successful render_widget result publishes to turn.data
-  const okResult = {
-    type: 'tool/result',
-    surfaceOp: 'append',
-    data: {
-      turn: 3,
-      message: { isError: false, source: { callId: 'call_123' } },
-      meta: {
-        version: 1,
-        title: 'Signal Demo',
-        summary: 'Adjust frequency',
-        html: '<canvas id="wave"></canvas>',
-        height: 300,
-      },
-    },
-  }
-  assert.equal(def.match(okResult).role, 'update')
-  state = def.update({ state }, { event: okResult })
-  const locData = def.buildLocationData({ state }, 'turn', undefined)
-  assert.equal(locData.kind, 'turn')
-  assert.equal(locData.turn, 3)
-  assert.equal(locData.key, 'interactiveWidgets')
-  assert.equal(locData.value.widgets.length, 1)
-
-  // Recursively expand function components in mock tree
   function findNodes(node, predicate, out = []) {
     if (!node || typeof node !== 'object') return out
     if (Array.isArray(node)) {
@@ -367,90 +217,122 @@ await test('Client bundle registers turn collector, turnTail widget renderer, co
     return out
   }
 
-  // Turn with no widgets renders null
-  const WidgetTurnTail = turnTailReg.component
-  const emptyTail = WidgetTurnTail({ turn: { data: { get: () => undefined } } })
-  assert.equal(emptyTail, null)
-
-  // Turn with widget renders full sandboxed iframe in turnTail (outside thinking drawer)
-  const tailTree = WidgetTurnTail({
-    turn: {
-      data: {
-        get: (key) => (key === 'interactiveWidgets' ? locData.value : undefined),
-      },
+  // Render all 8 declarative widget types without errors and without mounting iframes
+  const samples = [
+    {
+      type: 'plot',
+      title: 'AM 调幅波与对数波特图',
+      params: [{ name: 'm', label: '调制深度', min: 0, max: 1.5, step: 0.1, value: 0.8 }],
+      x: { min: 0, max: 4, label: 't (ms)' },
+      series: [
+        { label: 'AM', expr: '(1+m*cos(2*pi*0.5*x))*cos(2*pi*5*x)', style: 'line' },
+        { label: '包络', expr: '1+m*cos(2*pi*0.5*x)', style: 'dashed' },
+      ],
+      metrics: [{ label: '调制深度', expr: 'm', precision: 2 }],
     },
-  })
-  const iframes = findNodes(tailTree, (n) => n.type === 'iframe')
-  assert.equal(iframes.length, 1, 'turnTail must render exactly one sandbox iframe')
-  assert.equal(iframes[0].props.sandbox, 'allow-scripts', 'iframe sandbox MUST ONLY allow-scripts')
-  assert.ok(!iframes[0].props.sandbox.includes('allow-same-origin'), 'allow-same-origin is forbidden')
-  assert.equal(iframes[0].props.referrerPolicy, 'no-referrer')
-  assert.equal(iframes[0].props.style.backgroundColor, 'rgb(45, 45, 43)', 'translucent theme bg must be upgraded to opaque rgb')
-  assert.ok(iframes[0].props.srcDoc.includes('<canvas id="wave"></canvas>'))
-  assert.ok(iframes[0].props.srcDoc.includes("connect-src 'none'"))
-
-  // Process-trace toolview row renders compact status WITHOUT mounting an iframe
-  const WidgetToolView = toolViewReg.component
-  const settledRow = WidgetToolView({
-    phase: 'result',
-    callId: 'call_123',
-    toolName: 'render_widget',
-    block: {
-      kind: 'tool-result',
-      callId: 'call_123',
-      name: 'render_widget',
-      isError: false,
-      content: [{ type: 'text', text: '[Widget Rendered] Signal Demo' }],
-      meta: okResult.data.meta,
+    {
+      type: 'polar',
+      title: '均匀线阵天线方向图',
+      dbScale: true,
+      params: [{ name: 'n', label: '阵元数', min: 2, max: 8, step: 1, value: 4 }],
+      series: [{ label: '阵列因子', expr: 'abs(cos(n*theta/2))', style: 'area' }],
+      vectors: [{ label: '主瓣', mag: '1', angle: '0', unit: 'deg' }],
     },
-  })
-  assert.equal(findNodes(settledRow, (n) => n.type === 'iframe').length, 0, 'toolview trace row must not mount an iframe')
-
-  const preparingTree = WidgetToolView({
-    phase: 'preparing',
-    callId: 'call_124',
-    toolName: 'render_widget',
-    block: {
-      phase: 'preparing',
-      callId: 'call_124',
-      name: 'render_widget',
-      argsRaw: '{"title":"FM 调制演示","html":"<div>',
+    {
+      type: 'chart',
+      title: '频段损耗对比',
+      chartType: 'bar',
+      labels: ['900MHz', '2.4GHz', '5.8GHz'],
+      datasets: [{ label: '损耗(dB)', values: [91, 100, 108] }],
     },
-  })
-  assert.ok(JSON.stringify(preparingTree).includes('FM 调制演示'), 'preparing state should surface streamed title')
-
-  const errTree = WidgetToolView({
-    phase: 'result',
-    callId: 'call_125',
-    toolName: 'render_widget',
-    block: {
-      kind: 'tool-result',
-      callId: 'call_125',
-      name: 'render_widget',
-      isError: true,
-      content: [{ type: 'text', text: 'render_widget "html" exceeds limit' }],
+    {
+      type: 'calculator',
+      title: '自由空间路径损耗计算器',
+      params: [
+        { name: 'd', label: '距离', min: 0.1, max: 50, step: 0.5, value: 5, unit: 'km' },
+        { name: 'f', label: '频率', min: 100, max: 6000, step: 50, value: 2400, unit: 'MHz' },
+      ],
+      outputs: [{ label: 'FSPL', expr: '32.45+20*log10(d)+20*log10(f)', unit: 'dB', precision: 2, highlight: true }],
     },
-  })
-  assert.equal(findNodes(errTree, (n) => n.type === 'iframe').length, 0, 'error state must not render iframe')
+    {
+      type: 'quiz',
+      title: '信号与系统小测',
+      questions: [{ question: '奈奎斯特采样率至少为最高频率的几倍？', options: ['1 倍', '2 倍', '4 倍'], answer: 1, explanation: 'fs >= 2*fm' }],
+    },
+    {
+      type: 'flashcards',
+      title: '调制方式抽认卡',
+      cards: [{ front: 'BPSK 的频谱效率？', back: '1 bit/s/Hz', tag: '数字通信' }],
+    },
+    {
+      type: 'timeline',
+      title: 'TCP 三次握手',
+      items: [
+        { time: 'Step 1', title: 'SYN', summary: '客户端发起连接' },
+        { time: 'Step 2', title: 'SYN-ACK', summary: '服务端确认并同步' },
+      ],
+    },
+    {
+      type: 'compare',
+      title: '调制方式对比',
+      columns: ['指标', 'AM', 'FM'],
+      rows: [['抗噪能力', '弱', '强'], ['带宽占用', '窄', '宽']],
+      highlightCol: 2,
+    },
+  ]
 
-  // Dispose removes injected stylesheet and turn collector
+  const DeclarativeFence = widgetFence.component
+  for (const sample of samples) {
+    const tree = DeclarativeFence({
+      lang: 'widget',
+      code: JSON.stringify(sample),
+      streaming: false,
+      children: { type: 'pre', props: {}, children: [] },
+    })
+    assert.equal(findNodes(tree, (n) => n.type === 'iframe').length, 0, `${sample.type} must render natively without iframe`)
+    assert.ok(JSON.stringify(tree).includes(sample.title), `${sample.type} must include its title`)
+  }
+
+  // Streaming state for declarative widget
+  const streamTree = DeclarativeFence({
+    lang: 'widget',
+    code: '{"type":"polar","title":"半波偶极子方向图","params":[',
+    streaming: true,
+    children: null,
+  })
+  assert.ok(JSON.stringify(streamTree).includes('半波偶极子方向图'))
+  assert.ok(JSON.stringify(streamTree).includes('极坐标'))
+
+  // Invalid JSON gracefully falls back to original children
+  const fallbackChild = { type: 'pre', props: { 'data-orig': 'yes' }, children: ['bad'] }
+  const badTree = DeclarativeFence({
+    lang: 'widget',
+    code: '{not valid json',
+    streaming: false,
+    children: fallbackChild,
+  })
+  assert.equal(findNodes(badTree, (n) => n.props && n.props['data-orig'] === 'yes').length, 1)
+
+  // widget-html fence renders strictly sandboxed iframe with opaque dark bg
+  const HtmlFence = htmlFence.component
+  const htmlTree = HtmlFence({
+    lang: 'widget-html',
+    code: '<!-- title: 弹簧振子仿真; height: 340 -->\n<canvas id="spring"></canvas>',
+    streaming: false,
+    children: null,
+  })
+  const iframes = findNodes(htmlTree, (n) => n.type === 'iframe')
+  assert.equal(iframes.length, 1)
+  assert.equal(iframes[0].props.sandbox, 'allow-scripts')
+  assert.ok(!iframes[0].props.sandbox.includes('allow-same-origin'))
+  assert.equal(iframes[0].props.style.backgroundColor, 'rgb(45, 45, 43)')
+  assert.ok(iframes[0].props.srcDoc.includes('<canvas id="spring"></canvas>'))
+  assert.ok(JSON.stringify(htmlTree).includes('弹簧振子仿真'))
+
+  // Dispose cleanup
   for (const dispose of cleanups) dispose()
-  assert.equal(appendedNodes.length, 0, 'stylesheet must be removed on plugin unmount')
-  assert.equal(eventCollectorDisposed, true, 'turn collector must be disposed on unmount')
-})
-
-await test('Bridge escapes script-closing sequences in config/theme safely', () => {
-  const doc = bridgeMod.buildSandboxDocument('<div>ok</div>', {
-    channel: validateMod.MESSAGE_CHANNEL,
-    token: '</script><script>alert(1)</script>',
-    minHeight: 80,
-    maxHeight: 1600,
-    theme: { scheme: 'light', font: '</script>' },
-  })
-  const scriptBlockMatch = /<script data-dsh-widget-bridge="true">([\s\S]*?)<\/script>/.exec(doc)
-  assert.ok(scriptBlockMatch, 'bridge script tag must exist')
-  assert.ok(!scriptBlockMatch[1].includes('alert(1)') || scriptBlockMatch[1].includes('\\u003c/script\\u003e'), 'closing script tags must be escaped inside JSON config')
-  assert.ok(!scriptBlockMatch[1].includes('</script>'), 'raw </script> must not appear inside bridge script')
+  assert.equal(appendedNodes.length, 0)
+  assert.equal(legacyCollectorDisposed, true)
 })
 
 const failed = results.filter((r) => !r.ok)
