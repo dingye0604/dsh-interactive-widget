@@ -4,9 +4,13 @@
  * Build output of scripts/build.mjs; edit src/ and rebuild.
  *
  * Integrates strictly via documented DSH extension points:
- *   - `ctx.slots.inject('tool.call.toolview', ...)` with key `render_widget`
- *   - One plugin-owned `<style>` element released with the plugin fiber
- *   - Host React provided by `window.__ModuleLoader__`
+ *   - `ctx.uiConversation.events.register(...)` collects settled `render_widget`
+ *     results per Turn onto `turn.data` (`interactiveWidgets`).
+ *   - `conversation.chat.turnTail` renders the full interactive sandboxed
+ *     widgets permanently below the final assistant reply (never collapsed into
+ *     the thinking / tool-calls drawer).
+ *   - `tool.call.toolview` (`key: 'render_widget'`) renders a compact status
+ *     row inside the tool-call trace while streaming or when expanded.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-interactive-widget',
@@ -20,6 +24,7 @@ window.__ModuleLoader__.load({
 
     const PKG = 'dsh-interactive-widget'
     const TOOL_NAME = __TOOL_NAME__
+    const TURN_DATA_KEY = 'interactiveWidgets'
     const MESSAGE_CHANNEL = __MESSAGE_CHANNEL__
     const MIN_HEIGHT = __MIN_HEIGHT__
     const MAX_HEIGHT = __MAX_HEIGHT__
@@ -61,38 +66,35 @@ window.__ModuleLoader__.load({
       return ''
     }
 
-    function parsePayload(block) {
-      // 1. Prefer durable presentation metadata attached by Host `output.presentationMeta`
-      if (block && typeof block === 'object' && block.meta && typeof block.meta === 'object') {
-        const meta = block.meta
-        if (typeof meta.html === 'string' && meta.html.trim()) {
-          return {
-            title: typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : 'Interactive Widget',
-            summary: typeof meta.summary === 'string' ? meta.summary.trim() : '',
-            html: meta.html,
-            height: clampHeight(meta.height),
-          }
-        }
+    function normalizeWidgetRecord(source, callId) {
+      if (!source || typeof source !== 'object') return null
+      if (typeof source.html !== 'string' || !source.html.trim()) return null
+      return {
+        callId: String(callId || source.callId || 'widget'),
+        title: typeof source.title === 'string' && source.title.trim() ? source.title.trim() : 'Interactive Widget',
+        summary: typeof source.summary === 'string' ? source.summary.trim() : '',
+        html: source.html,
+        height: clampHeight(source.height),
       }
+    }
 
-      // 2. Fall back to recorded raw tool arguments
-      const raw = readRawArgs(block)
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw)
-          if (parsed && typeof parsed === 'object' && typeof parsed.html === 'string' && parsed.html.trim()) {
-            return {
-              title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : 'Interactive Widget',
-              summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
-              html: parsed.html,
-              height: clampHeight(parsed.height),
-            }
-          }
-        } catch {
-          // Partial or malformed JSON handled by caller
-        }
+    function parseRawArgsToWidget(raw, callId) {
+      if (typeof raw !== 'string' || !raw) return null
+      try {
+        return normalizeWidgetRecord(JSON.parse(raw), callId)
+      } catch {
+        return null
       }
-      return null
+    }
+
+    function parseBlockPayload(block) {
+      if (!block || typeof block !== 'object') return null
+      const callId = block.callId || ''
+      if (block.meta && typeof block.meta === 'object') {
+        const fromMeta = normalizeWidgetRecord(block.meta, callId)
+        if (fromMeta) return fromMeta
+      }
+      return parseRawArgsToWidget(readRawArgs(block), callId)
     }
 
     function formatErrorDetails(block) {
@@ -109,6 +111,44 @@ window.__ModuleLoader__.load({
         if (parts.length > 0) return parts.join(': ')
       }
       return 'Widget execution returned an error.'
+    }
+
+    /**
+     * Guarantee an opaque background color so translucent glass themes or
+     * desktop wallpaper plugins never bleed through canvas/SVG widgets.
+     */
+    function ensureOpaqueColor(raw, fallback) {
+      if (typeof raw !== 'string') return fallback
+      const val = raw.trim()
+      if (!val || val === 'transparent' || val === 'none') return fallback
+
+      // Hex #rgb / #rrggbb / #rrggbbaa
+      if (/^#[0-9a-f]{3}$/i.test(val) || /^#[0-9a-f]{6}$/i.test(val)) {
+        return val
+      }
+      if (/^#[0-9a-f]{8}$/i.test(val)) {
+        const alpha = parseInt(val.slice(7, 9), 16) / 255
+        if (alpha === 0) return fallback
+        return alpha < 0.92 ? val.slice(0, 7) : val
+      }
+
+      // rgb(r, g, b) or rgba(r, g, b, a) or space-separated rgb(r g b / a)
+      const rgbaMatch = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(val)
+      if (rgbaMatch) {
+        const r = Math.round(Number(rgbaMatch[1]))
+        const g = Math.round(Number(rgbaMatch[2]))
+        const b = Math.round(Number(rgbaMatch[3]))
+        let a = 1
+        if (rgbaMatch[4] !== undefined) {
+          a = rgbaMatch[4].endsWith('%') ? parseFloat(rgbaMatch[4]) / 100 : parseFloat(rgbaMatch[4])
+        }
+        if (!Number.isFinite(a) || a <= 0.02) return fallback
+        return a < 0.95 ? `rgb(${r}, ${g}, ${b})` : val
+      }
+
+      // Any complex CSS expression like color-mix(...) or var(...) with unknown alpha
+      if (/color-mix|alpha|rgba|hsla/i.test(val)) return fallback
+      return val
     }
 
     /** Sample current DSH CSS variables and color scheme from document.body. */
@@ -130,14 +170,18 @@ window.__ModuleLoader__.load({
         }
         return fallback
       }
+      const solidBgFallback = isDark ? '#232321' : '#ffffff'
+      const solidSurfaceFallback = isDark ? '#2d2d2b' : '#f5f5f3'
+      const rawBg = pick(['--dsw-alias-bg-base', '--dsw-alias-bg-layer-1'], solidBgFallback)
+      const rawSurface = pick(['--dsw-alias-bg-layer-2', '--dsw-alias-bg-layer-1'], solidSurfaceFallback)
       return {
         scheme: isDark ? 'dark' : 'light',
-        bg: pick(['--dsw-alias-bg-base', '--dsw-alias-bg-layer-1'], isDark ? '#1e1f22' : '#ffffff'),
-        surface: pick(['--dsw-alias-bg-layer-2', '--dsw-alias-bg-layer-1'], isDark ? '#2b2d31' : '#f6f7f9'),
-        text: pick(['--dsw-alias-label-primary'], isDark ? '#e6e8eb' : '#1f2329'),
-        muted: pick(['--dsw-alias-label-secondary', '--dsw-alias-label-tertiary'], isDark ? '#9ea4b0' : '#646a73'),
+        bg: ensureOpaqueColor(rawBg, solidBgFallback),
+        surface: ensureOpaqueColor(rawSurface, solidSurfaceFallback),
+        text: pick(['--dsw-alias-label-primary'], isDark ? '#ecece9' : '#1f2329'),
+        muted: pick(['--dsw-alias-label-secondary', '--dsw-alias-label-tertiary'], isDark ? '#a6a6a0' : '#646a73'),
         accent: pick(['--dsw-alias-brand-primary'], '#4d6bfe'),
-        border: pick(['--dsw-alias-border-l2', '--dsw-alias-border-primary'], isDark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.12)'),
+        border: pick(['--dsw-alias-border-l2', '--dsw-alias-border-primary'], isDark ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.12)'),
         font: pick(['--dsw-font-family'], DEFAULT_THEME_VARS.font),
         mono: pick(['--ds-font-family-code'], DEFAULT_THEME_VARS.mono),
       }
@@ -177,6 +221,92 @@ window.__ModuleLoader__.load({
         }
       }, [])
       return theme
+    }
+
+    /**
+     * Conversation event collector (mirrors ui-deliverables' turn-deliverables):
+     * accumulates settled `render_widget` results per Turn and publishes them to
+     * `turn.data` so `conversation.chat.turnTail` renders them outside the
+     * collapsible thinking/tool-call drawer.
+     */
+    const widgetTurnDefinition = {
+      kind: 'interactive-widgets',
+      match(event) {
+        if (!event || typeof event !== 'object' || !event.data) return null
+        if (event.type === 'turn/start' && typeof event.data.turn === 'number') {
+          return { id: String(event.data.turn), role: 'start' }
+        }
+        if (event.type === 'tool/call' && typeof event.data.turn === 'number') {
+          return { id: String(event.data.turn), role: 'update' }
+        }
+        if (event.type === 'tool/result' && typeof event.data.turn === 'number') {
+          if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return null
+          return { id: String(event.data.turn), role: 'update' }
+        }
+        if (event.type === 'tool/ptc-dispatch' && typeof event.data.turn === 'number' && event.data.name === TOOL_NAME) {
+          return { id: String(event.data.turn), role: 'update' }
+        }
+        return null
+      },
+      start(_context, match) {
+        return {
+          turn: match.event.data.turn,
+          calls: new Map(),
+          widgets: [],
+        }
+      },
+      update(context, match) {
+        const state = context.state
+        if (!state) return state
+        const event = match.event
+
+        if (event.type === 'tool/call') {
+          if (event.data.name !== TOOL_NAME) return state
+          const callId = String(event.data.callId || '')
+          const parsed = parseRawArgsToWidget(event.data.arguments, callId)
+          if (!parsed) return state
+          const calls = new Map(state.calls)
+          calls.set(callId, parsed)
+          return { ...state, calls }
+        }
+
+        if (event.type === 'tool/ptc-dispatch') {
+          if (event.data.isError === true) return state
+          const callId = String(event.data.subCallId || event.data.callId || '')
+          const widget = normalizeWidgetRecord(event.data.meta, callId)
+            || normalizeWidgetRecord(event.data.arguments, callId)
+          if (!widget) return state
+          const filtered = state.widgets.filter((item) => item.callId !== widget.callId)
+          return { ...state, widgets: [...filtered, widget] }
+        }
+
+        if (event.type !== 'tool/result') return state
+        const msg = event.data.message
+        if (!msg || msg.isError === true) return state
+        const callId = String(msg.source && msg.source.callId !== undefined ? msg.source.callId : '')
+        const widget = normalizeWidgetRecord(event.data.meta, callId) || state.calls.get(callId) || null
+        if (!widget) return state
+        const filtered = state.widgets.filter((item) => item.callId !== widget.callId)
+        return { ...state, widgets: [...filtered, widget] }
+      },
+      buildLocationData(context, scope, previous) {
+        if (scope !== 'turn' || !context.state) return null
+        if (context.state.widgets.length === 0) return null
+        if (previous
+          && previous.kind === 'turn'
+          && previous.turn === context.state.turn
+          && previous.key === TURN_DATA_KEY
+          && previous.value
+          && previous.value.widgets === context.state.widgets) {
+          return previous
+        }
+        return {
+          kind: 'turn',
+          turn: context.state.turn,
+          key: TURN_DATA_KEY,
+          value: { widgets: context.state.widgets },
+        }
+      },
     }
 
     function SandboxFrame({ html, initialHeight, callId, resetCount, theme, onRuntimeError, fullHeight }) {
@@ -239,13 +369,14 @@ window.__ModuleLoader__.load({
         sandbox: 'allow-scripts',
         referrerPolicy: 'no-referrer',
         srcDoc,
-        style: fullHeight ? { height: '100%' } : { height: `${height}px` },
+        style: fullHeight
+          ? { height: '100%', backgroundColor: theme.bg }
+          : { height: `${height}px`, backgroundColor: theme.bg },
       })
     }
 
-    function WidgetToolView(props) {
-      const { phase, block, callId, inspect } = props
-      const theme = useHostTheme()
+    /** Full interactive widget card rendered in `conversation.chat.turnTail`. */
+    function WidgetCard({ widget, theme }) {
       const [collapsed, setCollapsed] = useState(false)
       const [showSource, setShowSource] = useState(false)
       const [fullscreen, setFullscreen] = useState(false)
@@ -267,85 +398,18 @@ window.__ModuleLoader__.load({
         setResetCount((n) => n + 1)
       }, [])
 
-      // 1. Streaming / preparing phase
-      if (phase === 'preparing') {
-        const raw = readRawArgs(block)
-        const streamingTitle = extractStreamingTitle(raw) || '正在生成交互组件…'
-        const chars = raw ? raw.length : 0
-        return h('div', {
-          className: 'dsh-widget-card',
-          'data-tool': TOOL_NAME,
-          'data-state': 'preparing',
-        },
-          h('div', { className: 'dsh-widget-header' },
-            h('div', { className: 'dsh-widget-title-group' },
-              h('span', { className: 'dsh-widget-dot', 'data-state': 'running' }),
-              h('span', { className: 'dsh-widget-title' }, streamingTitle),
-              h('span', { className: 'dsh-widget-badge' }, 'Widget'),
-            ),
-          ),
-          h('div', { className: 'dsh-widget-placeholder' },
-            h('span', null, '正在构建交互界面…'),
-            chars > 0 ? h('span', null, `${chars} 字符`) : null,
-          ),
-        )
-      }
-
-      const settled = phase === 'result' || Boolean(block && 'kind' in block)
-      const isStopped = settled && block?.error?.code === 'interrupted'
-      const isError = settled && Boolean(block?.isError)
-      const payload = parsePayload(block)
-
-      // 2. Running phase (tool invoked, waiting for execution settle)
-      if (!settled) {
-        const pendingTitle = (payload && payload.title) || extractStreamingTitle(readRawArgs(block)) || '正在加载交互组件…'
-        return h('div', {
-          className: 'dsh-widget-card',
-          'data-tool': TOOL_NAME,
-          'data-state': 'running',
-        },
-          h('div', { className: 'dsh-widget-header' },
-            h('div', { className: 'dsh-widget-title-group' },
-              h('span', { className: 'dsh-widget-dot', 'data-state': 'running' }),
-              h('span', { className: 'dsh-widget-title' }, pendingTitle),
-              h('span', { className: 'dsh-widget-badge' }, 'Widget'),
-            ),
-          ),
-          h('div', { className: 'dsh-widget-placeholder' },
-            h('span', null, '校验并挂载沙箱组件中…'),
-          ),
-        )
-      }
-
-      // 3. Error / interrupted / missing HTML fallback
-      if (isError || isStopped || !payload) {
-        const errTitle = (payload && payload.title) || (isStopped ? '交互组件已停止' : '交互组件渲染失败')
-        return h('div', {
-          className: 'dsh-widget-card',
-          'data-tool': TOOL_NAME,
-          'data-state': isStopped ? 'stopped' : 'error',
-        },
-          h('div', { className: 'dsh-widget-header' },
-            h('div', { className: 'dsh-widget-title-group' },
-              h('span', { className: 'dsh-widget-dot', 'data-state': 'error' }),
-              h('span', { className: 'dsh-widget-title' }, errTitle),
-              h('span', { className: 'dsh-widget-badge' }, isStopped ? '已停止' : '错误'),
-            ),
-            inspect ? h('div', { className: 'dsh-widget-actions' },
-              h('button', { type: 'button', className: 'dsh-widget-btn', onClick: inspect }, '检查'),
-            ) : null,
-          ),
-          h('div', { className: 'dsh-widget-error' }, formatErrorDetails(block)),
-        )
-      }
-
       const handleCopySource = () => {
         if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(payload.html).then(() => {
+          navigator.clipboard.writeText(widget.html).then(() => {
             setCopied(true)
             setTimeout(() => setCopied(false), 1600)
           }).catch(() => {})
         }
+      }
+
+      const cardStyle = {
+        '--dsh-widget-card-bg': theme.bg,
+        '--dsh-widget-header-bg': theme.surface,
       }
 
       return h(React.Fragment, null,
@@ -354,11 +418,12 @@ window.__ModuleLoader__.load({
           'data-tool': TOOL_NAME,
           'data-state': 'ok',
           'data-collapsed': collapsed ? 'true' : 'false',
+          style: cardStyle,
         },
           h('div', { className: 'dsh-widget-header' },
             h('div', { className: 'dsh-widget-title-group' },
               h('span', { className: 'dsh-widget-dot', 'data-state': 'ok' }),
-              h('span', { className: 'dsh-widget-title', title: payload.title }, payload.title),
+              h('span', { className: 'dsh-widget-title', title: widget.title }, widget.title),
               h('span', { className: 'dsh-widget-badge' }, 'Widget'),
             ),
             h('div', { className: 'dsh-widget-actions' },
@@ -391,9 +456,9 @@ window.__ModuleLoader__.load({
           ),
           !collapsed ? h('div', { className: 'dsh-widget-body' },
             h(SandboxFrame, {
-              html: payload.html,
-              initialHeight: payload.height,
-              callId,
+              html: widget.html,
+              initialHeight: widget.height,
+              callId: widget.callId,
               resetCount,
               theme,
               onRuntimeError: setRuntimeError,
@@ -401,24 +466,19 @@ window.__ModuleLoader__.load({
             }),
             runtimeError ? h('div', { className: 'dsh-widget-runtime-banner' }, `脚本提示：${runtimeError}`) : null,
           ) : null,
-          collapsed && payload.summary ? h('div', { className: 'dsh-widget-summary-line' }, payload.summary) : null,
+          collapsed && widget.summary ? h('div', { className: 'dsh-widget-summary-line' }, widget.summary) : null,
           showSource ? h('div', { className: 'dsh-widget-source-panel' },
             h('div', { className: 'dsh-widget-source-bar' },
-              h('span', null, `HTML 源码 (${payload.html.length} 字符)`),
+              h('span', null, `HTML 源码 (${widget.html.length} 字符)`),
               h('div', { className: 'dsh-widget-actions' },
                 h('button', {
                   type: 'button',
                   className: 'dsh-widget-btn',
                   onClick: handleCopySource,
                 }, copied ? '已复制' : '复制'),
-                inspect ? h('button', {
-                  type: 'button',
-                  className: 'dsh-widget-btn',
-                  onClick: inspect,
-                }, '检查调用') : null,
               ),
             ),
-            h('pre', { className: 'dsh-widget-source-code' }, payload.html),
+            h('pre', { className: 'dsh-widget-source-code' }, widget.html),
           ) : null,
         ),
         fullscreen ? h('div', {
@@ -427,11 +487,11 @@ window.__ModuleLoader__.load({
             if (event.target === event.currentTarget) setFullscreen(false)
           },
         },
-          h('div', { className: 'dsh-widget-modal-sheet' },
+          h('div', { className: 'dsh-widget-modal-sheet', style: cardStyle },
             h('div', { className: 'dsh-widget-header' },
               h('div', { className: 'dsh-widget-title-group' },
                 h('span', { className: 'dsh-widget-dot', 'data-state': 'ok' }),
-                h('span', { className: 'dsh-widget-title' }, payload.title),
+                h('span', { className: 'dsh-widget-title' }, widget.title),
                 h('span', { className: 'dsh-widget-badge' }, '全屏模式'),
               ),
               h('div', { className: 'dsh-widget-actions' },
@@ -441,9 +501,9 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'dsh-widget-modal-body' },
               h(SandboxFrame, {
-                html: payload.html,
-                initialHeight: payload.height,
-                callId: `${callId}-fs`,
+                html: widget.html,
+                initialHeight: widget.height,
+                callId: `${widget.callId}-fs`,
                 resetCount,
                 theme,
                 onRuntimeError: setRuntimeError,
@@ -455,7 +515,106 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const inject = ['slots']
+    /** Turn-tail slot entry: renders all widgets produced in the completed Turn. */
+    function WidgetTurnTail(props) {
+      const turnData = props && props.turn && props.turn.data
+        ? props.turn.data.get(TURN_DATA_KEY)
+        : undefined
+      const widgets = turnData && Array.isArray(turnData.widgets) ? turnData.widgets : []
+      const theme = useHostTheme()
+      if (widgets.length === 0) return null
+      return h('div', {
+        className: 'dsh-widget-tail-stack',
+        'data-widget-turn-tail': 'true',
+      }, widgets.map((widget) => h(WidgetCard, {
+        key: widget.callId,
+        widget,
+        theme,
+      })))
+    }
+
+    /**
+     * Compact process-trace row rendered inside the collapsible tool-call drawer.
+     * Deliberately mounts NO iframe so it never collides with folding transitions.
+     */
+    function WidgetToolView(props) {
+      const { phase, block, inspect } = props
+      const [showSource, setShowSource] = useState(false)
+
+      if (phase === 'preparing') {
+        const raw = readRawArgs(block)
+        const title = extractStreamingTitle(raw) || '正在生成交互组件…'
+        const chars = raw ? raw.length : 0
+        return h('div', { className: 'dsh-widget-trace-row', 'data-tool': TOOL_NAME, 'data-state': 'preparing' },
+          h('div', { className: 'dsh-widget-trace-head' },
+            h('div', { className: 'dsh-widget-title-group' },
+              h('span', { className: 'dsh-widget-dot', 'data-state': 'running' }),
+              h('span', { className: 'dsh-widget-title' }, title),
+              h('span', { className: 'dsh-widget-badge' }, 'Widget'),
+            ),
+            h('span', { className: 'dsh-widget-trace-hint' }, chars > 0 ? `生成中 · ${chars} 字符` : '生成中…'),
+          ),
+        )
+      }
+
+      const settled = phase === 'result' || Boolean(block && 'kind' in block)
+      const payload = parseBlockPayload(block)
+
+      if (!settled) {
+        const title = (payload && payload.title) || extractStreamingTitle(readRawArgs(block)) || '准备交互组件…'
+        return h('div', { className: 'dsh-widget-trace-row', 'data-tool': TOOL_NAME, 'data-state': 'running' },
+          h('div', { className: 'dsh-widget-trace-head' },
+            h('div', { className: 'dsh-widget-title-group' },
+              h('span', { className: 'dsh-widget-dot', 'data-state': 'running' }),
+              h('span', { className: 'dsh-widget-title' }, title),
+              h('span', { className: 'dsh-widget-badge' }, 'Widget'),
+            ),
+            h('span', { className: 'dsh-widget-trace-hint' }, '校验中…'),
+          ),
+        )
+      }
+
+      const isStopped = Boolean(block && block.error && block.error.code === 'interrupted')
+      const isError = Boolean(block && block.isError)
+      if (isError || isStopped || !payload) {
+        const errTitle = (payload && payload.title) || (isStopped ? '交互组件已停止' : '交互组件渲染失败')
+        return h('div', { className: 'dsh-widget-trace-row', 'data-tool': TOOL_NAME, 'data-state': isStopped ? 'stopped' : 'error' },
+          h('div', { className: 'dsh-widget-trace-head' },
+            h('div', { className: 'dsh-widget-title-group' },
+              h('span', { className: 'dsh-widget-dot', 'data-state': 'error' }),
+              h('span', { className: 'dsh-widget-title' }, errTitle),
+              h('span', { className: 'dsh-widget-badge' }, isStopped ? '已停止' : '错误'),
+            ),
+            inspect ? h('button', { type: 'button', className: 'dsh-widget-btn', onClick: inspect }, '检查') : null,
+          ),
+          h('div', { className: 'dsh-widget-error' }, formatErrorDetails(block)),
+        )
+      }
+
+      return h('div', { className: 'dsh-widget-trace-row', 'data-tool': TOOL_NAME, 'data-state': 'ok' },
+        h('div', { className: 'dsh-widget-trace-head' },
+          h('div', { className: 'dsh-widget-title-group' },
+            h('span', { className: 'dsh-widget-dot', 'data-state': 'ok' }),
+            h('span', { className: 'dsh-widget-title', title: payload.title }, payload.title),
+            h('span', { className: 'dsh-widget-trace-hint' }, '已展示于回复下方'),
+          ),
+          h('div', { className: 'dsh-widget-actions' },
+            h('button', {
+              type: 'button',
+              className: 'dsh-widget-btn',
+              'data-active': showSource ? 'true' : 'false',
+              onClick: () => setShowSource((v) => !v),
+            }, showSource ? '收起源码' : '源码'),
+            inspect ? h('button', { type: 'button', className: 'dsh-widget-btn', onClick: inspect }, '检查') : null,
+          ),
+        ),
+        showSource ? h('div', { className: 'dsh-widget-source-panel' },
+          h('pre', { className: 'dsh-widget-source-code' }, payload.html),
+        ) : null,
+      )
+    }
+
+    const inject = ['slots', 'uiConversation']
 
     function apply(ctx) {
       ctx.effect(() => {
@@ -470,6 +629,18 @@ window.__ModuleLoader__.load({
         }
       }, 'interactive-widget: stylesheet')
 
+      ctx.effect(() => {
+        const dispose = ctx.uiConversation.events.register(widgetTurnDefinition)
+        return typeof dispose === 'function' ? dispose : () => {}
+      }, 'interactive-widget: turn collector')
+
+      ctx.slots.inject('conversation.chat.turnTail', () =>
+        ctx.slots.register(
+          { name: 'conversation.chat.turnTail', id: PKG },
+          WidgetTurnTail,
+        )
+      )
+
       ctx.slots.inject('tool.call.toolview', () =>
         ctx.slots.register(
           { name: 'tool.call.toolview', key: TOOL_NAME },
@@ -480,7 +651,10 @@ window.__ModuleLoader__.load({
 
     exports.apply = apply
     exports.inject = inject
+    exports.widgetTurnDefinition = widgetTurnDefinition
+    exports.WidgetTurnTail = WidgetTurnTail
     exports.WidgetToolView = WidgetToolView
+    exports.ensureOpaqueColor = ensureOpaqueColor
     exports.buildSandboxDocument = buildSandboxDocument
     return module.exports
   },

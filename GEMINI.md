@@ -3,8 +3,12 @@
 ## 目标
 
 为 DeepSeek Harness（目标版本 `0.2.2-rc.5`，Web / Desktop 客户端）提供通用的生成式交互小组件插件：
-- **Host 端**：注册 `render_widget` 工具，接收模型生成的自包含 HTML/SVG/Canvas/CSS/JS 交互片段与文字摘要；回传给模型历史记录的仅包含简短摘要以节省上下文 token。
-- **Client 端**：接管 `tool.call.toolview` 插槽中 `render_widget` 的展示，在隔离沙箱 `iframe` 中内联渲染，自动继承 DSH 主题变量并自适应高度，提供重置、源码查看/复制、全屏与折叠操作。
+- **Host 端**：注册 `render_widget` 工具，接收模型生成的自包含 HTML/SVG/Canvas/CSS/JS 交互片段与文字摘要；回传给模型历史记录的仅包含简短摘要以节省上下文 token，完整 HTML 通过 `output.presentationMeta` 持久化。
+- **Client 端**：
+  - 通过 `ctx.uiConversation.events.register` 收集每轮成功执行的 `render_widget` 结果并挂载到 `turn.data`；
+  - 通过 `conversation.chat.turnTail` 插槽在最终回答正文下方常驻渲染完整沙箱 `iframe` 小组件（不会被折叠进“思考 / 已调用工具”过程区，重开历史会话可自动恢复）；
+  - 在 `tool.call.toolview` 过程区仅展示一行紧凑状态条（生成中、已完成摘要或错误详情），不挂载 `iframe`；
+  - 自动继承 DSH 深/浅色主题变量并对半透明背景做实底保护（兼容磨砂玻璃主题与壁纸插件），支持自适应高度、重置、源码查看/复制、全屏与折叠。
 - **CLI / Headless 降级**：无前端 UI 时直接呈现 `title` 与 `summary` 纯文本摘要。
 
 ## 目录约定

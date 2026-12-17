@@ -168,7 +168,7 @@ await test('Bridge builds CSP-protected documents for both fragments and full HT
   assert.ok(fullDoc.includes('data-dsh-widget-bridge="true"'))
 })
 
-await test('Client bundle loads via window.__ModuleLoader__, registers tool.call.toolview, and cleans up on dispose', () => {
+await test('Client bundle registers turn collector, turnTail widget renderer, compact toolview row, and cleans up', () => {
   const bundleCode = readFileSync(join(root, 'lib/client.js'), 'utf8')
 
   let registeredModule = null
@@ -212,14 +212,25 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
     document: {
       head: fakeStyleParent,
       body: {
-        hasAttribute: () => false,
+        hasAttribute: () => true,
       },
       documentElement: {
-        getAttribute: () => 'light',
+        getAttribute: () => 'dark',
       },
       createElement(tag) {
         return { tagName: tag, dataset: {}, textContent: '', remove() {} }
       },
+    },
+    getComputedStyle() {
+      return {
+        colorScheme: 'dark',
+        getPropertyValue(prop) {
+          if (prop === '--dsw-alias-bg-base') return 'rgba(45, 45, 43, 0.66)'
+          if (prop === '--dsw-alias-bg-layer-2') return 'transparent'
+          if (prop === '--dsw-alias-brand-primary') return '#cc7d5e'
+          return ''
+        },
+      }
     },
     console,
     Math,
@@ -233,6 +244,9 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
     Symbol,
     RegExp,
     Error,
+    Map,
+    parseInt,
+    parseFloat,
     setTimeout,
   }
 
@@ -245,19 +259,35 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
     throw new Error(`Unexpected client require: ${id}`)
   })
 
-  assert.deepEqual(Array.from(modExports.inject), ['slots'])
+  assert.deepEqual(Array.from(modExports.inject), ['slots', 'uiConversation'])
   assert.equal(typeof modExports.apply, 'function')
+
+  // Verify opaque background guard against translucent glass/wallpaper values
+  assert.equal(modExports.ensureOpaqueColor('rgba(45, 45, 43, 0.66)', '#232321'), 'rgb(45, 45, 43)')
+  assert.equal(modExports.ensureOpaqueColor('transparent', '#232321'), '#232321')
+  assert.equal(modExports.ensureOpaqueColor('rgba(0, 0, 0, 0)', '#232321'), '#232321')
+  assert.equal(modExports.ensureOpaqueColor('#2d2d2b88', '#232321'), '#2d2d2b')
+  assert.equal(modExports.ensureOpaqueColor('#2d2d2b', '#232321'), '#2d2d2b')
 
   const cleanups = []
   const slotRegs = []
+  const registeredDefs = []
+  let eventCollectorDisposed = false
   const fakeCtx = {
     effect(fn) {
       const dispose = fn()
       if (typeof dispose === 'function') cleanups.push(dispose)
     },
+    uiConversation: {
+      events: {
+        register(def) {
+          registeredDefs.push(def)
+          return () => { eventCollectorDisposed = true }
+        },
+      },
+    },
     slots: {
-      inject(slotName, factory) {
-        assert.equal(slotName, 'tool.call.toolview')
+      inject(_slotName, factory) {
         factory()
       },
       register(spec, component) {
@@ -269,22 +299,42 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
   modExports.apply(fakeCtx)
   assert.equal(appendedNodes.length, 1)
   assert.equal(appendedNodes[0].dataset.plugin, 'dsh-interactive-widget')
-  assert.equal(slotRegs.length, 1)
-  assert.equal(slotRegs[0].spec.name, 'tool.call.toolview')
-  assert.equal(slotRegs[0].spec.key, 'render_widget')
+  assert.equal(registeredDefs.length, 1)
+  assert.equal(slotRegs.length, 2)
 
-  // Render settled widget tree and verify strict iframe sandbox boundary
-  const WidgetToolView = slotRegs[0].component
-  const tree = WidgetToolView({
-    phase: 'result',
-    callId: 'call_123',
-    toolName: 'render_widget',
-    block: {
-      kind: 'tool-result',
-      callId: 'call_123',
-      name: 'render_widget',
-      isError: false,
-      content: [{ type: 'text', text: '[Widget Rendered] Demo' }],
+  const turnTailReg = slotRegs.find((r) => r.spec.name === 'conversation.chat.turnTail')
+  const toolViewReg = slotRegs.find((r) => r.spec.name === 'tool.call.toolview')
+  assert.ok(turnTailReg, 'must register conversation.chat.turnTail slot')
+  assert.equal(turnTailReg.spec.id, 'dsh-interactive-widget')
+  assert.ok(toolViewReg, 'must register tool.call.toolview slot')
+  assert.equal(toolViewReg.spec.key, 'render_widget')
+
+  // Simulate DSH conversation event lifecycle for one Turn
+  const def = registeredDefs[0]
+  const turnStart = { type: 'turn/start', data: { turn: 3 } }
+  assert.deepEqual(Array.from(Object.values(def.match(turnStart))), ['3', 'start'])
+  let state = def.start({}, { event: turnStart })
+
+  // A failed widget call should be ignored
+  const errResult = {
+    type: 'tool/result',
+    surfaceOp: 'append',
+    data: {
+      turn: 3,
+      message: { isError: true, source: { callId: 'call_bad' } },
+      meta: { version: 1, title: 'Bad', html: '<p>bad</p>', summary: 'bad', height: 200 },
+    },
+  }
+  state = def.update({ state }, { event: errResult })
+  assert.equal(state.widgets.length, 0)
+
+  // A successful render_widget result publishes to turn.data
+  const okResult = {
+    type: 'tool/result',
+    surfaceOp: 'append',
+    data: {
+      turn: 3,
+      message: { isError: false, source: { callId: 'call_123' } },
       meta: {
         version: 1,
         title: 'Signal Demo',
@@ -293,9 +343,16 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
         height: 300,
       },
     },
-  })
+  }
+  assert.equal(def.match(okResult).role, 'update')
+  state = def.update({ state }, { event: okResult })
+  const locData = def.buildLocationData({ state }, 'turn', undefined)
+  assert.equal(locData.kind, 'turn')
+  assert.equal(locData.turn, 3)
+  assert.equal(locData.key, 'interactiveWidgets')
+  assert.equal(locData.value.widgets.length, 1)
 
-  // Recursively expand function components in our mock tree to locate <iframe>
+  // Recursively expand function components in mock tree
   function findNodes(node, predicate, out = []) {
     if (!node || typeof node !== 'object') return out
     if (Array.isArray(node)) {
@@ -310,15 +367,45 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
     return out
   }
 
-  const iframes = findNodes(tree, (n) => n.type === 'iframe')
-  assert.equal(iframes.length, 1, 'settled widget must render exactly one sandbox iframe')
+  // Turn with no widgets renders null
+  const WidgetTurnTail = turnTailReg.component
+  const emptyTail = WidgetTurnTail({ turn: { data: { get: () => undefined } } })
+  assert.equal(emptyTail, null)
+
+  // Turn with widget renders full sandboxed iframe in turnTail (outside thinking drawer)
+  const tailTree = WidgetTurnTail({
+    turn: {
+      data: {
+        get: (key) => (key === 'interactiveWidgets' ? locData.value : undefined),
+      },
+    },
+  })
+  const iframes = findNodes(tailTree, (n) => n.type === 'iframe')
+  assert.equal(iframes.length, 1, 'turnTail must render exactly one sandbox iframe')
   assert.equal(iframes[0].props.sandbox, 'allow-scripts', 'iframe sandbox MUST ONLY allow-scripts')
   assert.ok(!iframes[0].props.sandbox.includes('allow-same-origin'), 'allow-same-origin is forbidden')
   assert.equal(iframes[0].props.referrerPolicy, 'no-referrer')
+  assert.equal(iframes[0].props.style.backgroundColor, 'rgb(45, 45, 43)', 'translucent theme bg must be upgraded to opaque rgb')
   assert.ok(iframes[0].props.srcDoc.includes('<canvas id="wave"></canvas>'))
   assert.ok(iframes[0].props.srcDoc.includes("connect-src 'none'"))
 
-  // Render preparing phase
+  // Process-trace toolview row renders compact status WITHOUT mounting an iframe
+  const WidgetToolView = toolViewReg.component
+  const settledRow = WidgetToolView({
+    phase: 'result',
+    callId: 'call_123',
+    toolName: 'render_widget',
+    block: {
+      kind: 'tool-result',
+      callId: 'call_123',
+      name: 'render_widget',
+      isError: false,
+      content: [{ type: 'text', text: '[Widget Rendered] Signal Demo' }],
+      meta: okResult.data.meta,
+    },
+  })
+  assert.equal(findNodes(settledRow, (n) => n.type === 'iframe').length, 0, 'toolview trace row must not mount an iframe')
+
   const preparingTree = WidgetToolView({
     phase: 'preparing',
     callId: 'call_124',
@@ -330,10 +417,8 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
       argsRaw: '{"title":"FM 调制演示","html":"<div>',
     },
   })
-  const serializedPrep = JSON.stringify(preparingTree)
-  assert.ok(serializedPrep.includes('FM 调制演示'), 'preparing state should surface streamed title')
+  assert.ok(JSON.stringify(preparingTree).includes('FM 调制演示'), 'preparing state should surface streamed title')
 
-  // Render error phase (must not mount iframe)
   const errTree = WidgetToolView({
     phase: 'result',
     callId: 'call_125',
@@ -348,9 +433,10 @@ await test('Client bundle loads via window.__ModuleLoader__, registers tool.call
   })
   assert.equal(findNodes(errTree, (n) => n.type === 'iframe').length, 0, 'error state must not render iframe')
 
-  // Dispose removes injected stylesheet
+  // Dispose removes injected stylesheet and turn collector
   for (const dispose of cleanups) dispose()
   assert.equal(appendedNodes.length, 0, 'stylesheet must be removed on plugin unmount')
+  assert.equal(eventCollectorDisposed, true, 'turn collector must be disposed on unmount')
 })
 
 await test('Bridge escapes script-closing sequences in config/theme safely', () => {

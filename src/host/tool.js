@@ -14,7 +14,8 @@ import {
 } from './validate.js'
 
 export const TOOL_DESCRIPTION = [
-  'Render an interactive visual widget (HTML/SVG/Canvas/CSS/JS) inline inside the DeepSeek Harness Web/Desktop chat view.',
+  'Render an interactive visual widget (HTML/SVG/Canvas/CSS/JS) in the DeepSeek Harness Web/Desktop chat view.',
+  'The completed interactive widget is displayed permanently directly BELOW your final response (outside the collapsible thinking/tool-call trace), so refer to it as "below" if mentioning it in your final prose.',
   'Use this when an interactive diagram, parameter slider, live formula/waveform visualizer, calculator, or mini dashboard explains a concept better than static text.',
   'Guidelines for `html`:',
   '- Must be completely self-contained and offline-ready (no external CDN scripts, stylesheets, images, or network fetches; CSP blocks network requests).',
