@@ -220,36 +220,94 @@ export function createDeclarativeWidgets(React, mathApi) {
 
     const xSpec = spec.x && typeof spec.x === 'object' ? spec.x : {}
     const isLogX = xSpec.scale === 'log'
-    const xMin = Number.isFinite(Number(xSpec.min)) ? Number(xSpec.min) : (isLogX ? 1 : 0)
-    const xMax = Number.isFinite(Number(xSpec.max)) && Number(xSpec.max) > xMin
+    const equalAspect = Boolean(spec.equalAspect) && !isLogX
+    const rawXMin = Number.isFinite(Number(xSpec.min)) ? Number(xSpec.min) : (isLogX ? 1 : 0)
+    const rawXMax = Number.isFinite(Number(xSpec.max)) && Number(xSpec.max) > rawXMin
       ? Number(xSpec.max)
-      : (isLogX ? xMin * 1000 : xMin + 10)
+      : (isLogX ? rawXMin * 1000 : rawXMin + 10)
     const samples = Math.max(60, Math.min(1200, Math.round(Number(xSpec.samples) || 400)))
 
     const compiledSeries = useMemo(() => {
       const list = Array.isArray(spec.series) ? spec.series : []
       return list.map((s, idx) => {
         let fn = null
-        if (typeof s.expr === 'string' && s.expr.trim()) {
+        let xFn = null
+        let yFn = null
+        let pointExprFns = null
+        if (typeof s.xExpr === 'string' && s.xExpr.trim() && typeof s.yExpr === 'string' && s.yExpr.trim()) {
+          try {
+            xFn = compileMathExpression(s.xExpr)
+            yFn = compileMathExpression(s.yExpr)
+          } catch {
+            xFn = null
+            yFn = null
+          }
+        } else if (typeof s.expr === 'string' && s.expr.trim()) {
           try { fn = compileMathExpression(s.expr) } catch { fn = null }
         }
+        if (Array.isArray(s.pointExprs)) {
+          pointExprFns = s.pointExprs
+            .filter((pair) => Array.isArray(pair) && pair.length >= 2)
+            .map((pair) => {
+              try {
+                return [compileMathExpression(pair[0]), compileMathExpression(pair[1])]
+              } catch {
+                return [() => NaN, () => NaN]
+              }
+            })
+        }
+        const tSpec = s.t && typeof s.t === 'object' ? s.t : {}
+        const tMin = Number.isFinite(Number(tSpec.min)) ? Number(tSpec.min) : 0
+        const tMax = Number.isFinite(Number(tSpec.max)) && Number(tSpec.max) > tMin ? Number(tSpec.max) : Math.PI * 2
+        const tSamples = Math.max(40, Math.min(1000, Math.round(Number(tSpec.samples) || 260)))
         return {
           idx,
           label: typeof s.label === 'string' && s.label.trim() ? s.label : `曲线 ${idx + 1}`,
-          style: s.style || 'line',
+          style: s.style || (pointExprFns ? 'scatter' : 'line'),
           color: typeof s.color === 'string' && s.color.trim() ? s.color : palette[idx % palette.length],
           fn,
+          xFn,
+          yFn,
+          tMin,
+          tMax,
+          tSamples,
+          pointExprFns,
           points: Array.isArray(s.points) ? s.points : null,
+          pointLabels: Array.isArray(s.pointLabels) ? s.pointLabels.map(String) : null,
         }
       })
     }, [spec.series, palette])
 
+    const padL = 52
+    const padR = 18
+    const padT = 16
+    const padB = 34
+    const plotW = Math.max(80, width - padL - padR)
+    const plotH = Math.max(80, height - padT - padB)
+
     const computed = useMemo(() => {
-      const logMin = isLogX ? Math.log10(Math.max(xMin, 1e-9)) : 0
-      const logMax = isLogX ? Math.log10(Math.max(xMax, Math.max(xMin, 1e-9) * 10)) : 1
+      const logMin = isLogX ? Math.log10(Math.max(rawXMin, 1e-9)) : 0
+      const logMax = isLogX ? Math.log10(Math.max(rawXMax, Math.max(rawXMin, 1e-9) * 10)) : 1
 
       const allSeriesPts = compiledSeries.map((s) => {
         if (hiddenSeries[s.idx]) return []
+        const scope = { ...values }
+        if (s.pointExprFns) {
+          return s.pointExprFns.map(([fx, fy]) => [fx(scope), fy(scope)])
+        }
+        if (s.xFn && s.yFn) {
+          const pts = []
+          for (let i = 0; i <= s.tSamples; i++) {
+            const tVal = s.tMin + (i / s.tSamples) * (s.tMax - s.tMin)
+            scope.t = tVal
+            scope.theta = tVal
+            scope.x = tVal
+            const px = s.xFn(scope)
+            const py = s.yFn(scope)
+            pts.push([Number.isFinite(px) ? px : NaN, Number.isFinite(py) ? py : NaN])
+          }
+          return pts
+        }
         if (s.points) {
           return s.points
             .filter((pt) => Array.isArray(pt) && pt.length >= 2 && Number.isFinite(Number(pt[0])) && Number.isFinite(Number(pt[1])))
@@ -257,10 +315,9 @@ export function createDeclarativeWidgets(React, mathApi) {
         }
         if (!s.fn) return []
         const pts = []
-        const scope = { ...values }
         for (let i = 0; i <= samples; i++) {
           const u = i / samples
-          const x = isLogX ? Math.pow(10, logMin + u * (logMax - logMin)) : xMin + u * (xMax - xMin)
+          const x = isLogX ? Math.pow(10, logMin + u * (logMax - logMin)) : rawXMin + u * (rawXMax - rawXMin)
           scope.x = x
           scope.t = x
           scope.f = x
@@ -270,6 +327,8 @@ export function createDeclarativeWidgets(React, mathApi) {
         return pts
       })
 
+      let xMin = rawXMin
+      let xMax = rawXMax
       let yMin = spec.y && Number.isFinite(Number(spec.y.min)) ? Number(spec.y.min) : Infinity
       let yMax = spec.y && Number.isFinite(Number(spec.y.max)) ? Number(spec.y.max) : -Infinity
       if (!Number.isFinite(yMin) || !Number.isFinite(yMax) || yMax <= yMin) {
@@ -299,22 +358,34 @@ export function createDeclarativeWidgets(React, mathApi) {
         yMin = lo
         yMax = hi
       }
-      return { allSeriesPts, yMin, yMax, logMin, logMax }
-    }, [compiledSeries, hiddenSeries, values, samples, isLogX, xMin, xMax, spec.y])
 
-    const padL = 52
-    const padR = 18
-    const padT = 16
-    const padB = 34
-    const plotW = Math.max(80, width - padL - padR)
-    const plotH = Math.max(80, height - padT - padB)
+      if (equalAspect && plotW > 0 && plotH > 0) {
+        const xSpan = xMax - xMin || 1
+        const ySpan = yMax - yMin || 1
+        const targetRatio = plotW / plotH
+        const curRatio = xSpan / ySpan
+        if (curRatio < targetRatio) {
+          const nextXSpan = ySpan * targetRatio
+          const midX = (xMin + xMax) / 2
+          xMin = midX - nextXSpan / 2
+          xMax = midX + nextXSpan / 2
+        } else if (curRatio > targetRatio) {
+          const nextYSpan = xSpan / targetRatio
+          const midY = (yMin + yMax) / 2
+          yMin = midY - nextYSpan / 2
+          yMax = midY + nextYSpan / 2
+        }
+      }
+
+      return { allSeriesPts, xMin, xMax, yMin, yMax, logMin, logMax }
+    }, [compiledSeries, hiddenSeries, values, samples, isLogX, rawXMin, rawXMax, spec.y, equalAspect, plotW, plotH])
 
     const mapX = (x) => {
       if (isLogX) {
         const lx = Math.log10(Math.max(x, 1e-12))
         return padL + ((lx - computed.logMin) / (computed.logMax - computed.logMin || 1)) * plotW
       }
-      return padL + ((x - xMin) / (xMax - xMin || 1)) * plotW
+      return padL + ((x - computed.xMin) / (computed.xMax - computed.xMin || 1)) * plotW
     }
     const mapY = (y) => padT + (1 - (y - computed.yMin) / (computed.yMax - computed.yMin || 1)) * plotH
 
@@ -375,7 +446,7 @@ export function createDeclarativeWidgets(React, mathApi) {
       } else {
         const xTicks = 5
         for (let i = 0; i <= xTicks; i++) {
-          const xv = xMin + (i / xTicks) * (xMax - xMin)
+          const xv = computed.xMin + (i / xTicks) * (computed.xMax - computed.xMin)
           const px = mapX(xv)
           ctx.strokeStyle = gridColor
           ctx.beginPath()
@@ -386,7 +457,7 @@ export function createDeclarativeWidgets(React, mathApi) {
         }
       }
 
-      // Zero axes highlight
+      // Zero axes highlight (both y=0 and x=0 when in view)
       if (computed.yMin < 0 && computed.yMax > 0) {
         const zy = mapY(0)
         ctx.strokeStyle = zeroColor
@@ -394,6 +465,15 @@ export function createDeclarativeWidgets(React, mathApi) {
         ctx.beginPath()
         ctx.moveTo(padL, zy)
         ctx.lineTo(padL + plotW, zy)
+        ctx.stroke()
+      }
+      if (!isLogX && computed.xMin < 0 && computed.xMax > 0) {
+        const zx = mapX(0)
+        ctx.strokeStyle = zeroColor
+        ctx.lineWidth = 1.2
+        ctx.beginPath()
+        ctx.moveTo(zx, padT)
+        ctx.lineTo(zx, padT + plotH)
         ctx.stroke()
       }
 
@@ -425,6 +505,28 @@ export function createDeclarativeWidgets(React, mathApi) {
         const s = compiledSeries[sIdx]
         const pts = computed.allSeriesPts[sIdx]
         if (!pts || pts.length === 0) continue
+
+        if (s.style === 'scatter') {
+          ctx.fillStyle = s.color
+          ctx.font = `600 11px ${theme.mono}`
+          ctx.textAlign = 'left'
+          ctx.textBaseline = 'bottom'
+          for (let i = 0; i < pts.length; i++) {
+            const [xv, yv] = pts[i]
+            if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue
+            const px = mapX(xv)
+            const py = mapY(yv)
+            ctx.fillStyle = s.color
+            ctx.beginPath()
+            ctx.arc(px, py, 4.5, 0, Math.PI * 2)
+            ctx.fill()
+            if (s.pointLabels && s.pointLabels[i]) {
+              ctx.fillStyle = theme.text
+              ctx.fillText(s.pointLabels[i], px + 7, py - 4)
+            }
+          }
+          continue
+        }
 
         if (s.style === 'stem') {
           ctx.strokeStyle = s.color
@@ -488,7 +590,7 @@ export function createDeclarativeWidgets(React, mathApi) {
         let drawing = false
         for (let i = 0; i < pts.length; i++) {
           const [xv, yv] = pts[i]
-          if (!Number.isFinite(yv)) {
+          if (!Number.isFinite(xv) || !Number.isFinite(yv)) {
             drawing = false
             continue
           }
@@ -532,7 +634,7 @@ export function createDeclarativeWidgets(React, mathApi) {
       }
 
       ctx.restore()
-    }, [width, height, theme, computed, compiledSeries, hiddenSeries, hoverX, values, isLogX, xMin, xMax, xSpec.label, spec.y])
+    }, [width, height, theme, computed, compiledSeries, hiddenSeries, hoverX, values, isLogX, xSpec.label, spec.y])
 
     const onMouseMove = (e) => {
       const rect = e.currentTarget.getBoundingClientRect()
@@ -542,7 +644,9 @@ export function createDeclarativeWidgets(React, mathApi) {
         return
       }
       const u = (rx - padL) / plotW
-      const xv = isLogX ? Math.pow(10, computed.logMin + u * (computed.logMax - computed.logMin)) : xMin + u * (xMax - xMin)
+      const xv = isLogX
+        ? Math.pow(10, computed.logMin + u * (computed.logMax - computed.logMin))
+        : computed.xMin + u * (computed.xMax - computed.xMin)
       setHoverX(xv)
     }
 

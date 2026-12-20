@@ -56,7 +56,10 @@ await test('Host plugin injects concise systemPrompt section with interpolate:fa
   assert.equal(sections[0].interpolate, false)
   assert.ok(sections[0].text.includes('```widget'))
   assert.ok(sections[0].text.includes('```widget-html'))
+  assert.ok(sections[0].text.includes('NEVER write standalone'))
+  assert.ok(sections[0].text.includes('NEVER proactively output'))
   assert.ok(sections[0].text.includes('"polar"'))
+  assert.ok(sections[0].text.includes('equalAspect'))
   assert.ok(sections[0].text.length < 4000, 'system prompt guidance should stay concise')
 })
 
@@ -229,6 +232,28 @@ await test('Client bundle registers inline fence renderers for all 8 declarative
         { label: '包络', expr: '1+m*cos(2*pi*0.5*x)', style: 'dashed' },
       ],
       metrics: [{ label: '调制深度', expr: 'm', precision: 2 }],
+    },
+    {
+      type: 'plot',
+      title: 'QPSK 星座图与单位圆',
+      equalAspect: true,
+      params: [{ name: 'phi', label: '相偏(deg)', min: -45, max: 45, step: 1, value: 0 }],
+      x: { min: -1.6, max: 1.6, label: 'I' },
+      y: { min: -1.6, max: 1.6, label: 'Q' },
+      series: [
+        { label: '单位圆', xExpr: 'cos(t)', yExpr: 'sin(t)', style: 'dashed' },
+        {
+          label: 'QPSK 星座点',
+          style: 'scatter',
+          pointExprs: [
+            ['cos(rad(45+phi))', 'sin(rad(45+phi))'],
+            ['cos(rad(135+phi))', 'sin(rad(135+phi))'],
+            ['cos(rad(225+phi))', 'sin(rad(225+phi))'],
+            ['cos(rad(315+phi))', 'sin(rad(315+phi))'],
+          ],
+          pointLabels: ['00', '01', '11', '10'],
+        },
+      ],
     },
     {
       type: 'polar',

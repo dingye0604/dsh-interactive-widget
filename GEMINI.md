@@ -4,12 +4,13 @@
 
 为 DeepSeek Harness（目标版本 `0.2.2-rc.5`，Web / Desktop 客户端）提供接近 ChatGPT 原生体验的聊天内联交互小组件插件：
 
-- **Host 端（自然触发，零显式工具调用）**：
-  - 注入 `systemPrompt` 服务，通过 `ctx.systemPrompt.section(...)` 注册克制的系统引导，让模型在教学解释、公式/信号可视化、数据对比、测验复习、方案权衡等场景下，**无需用户点名工具**即可在正文任意位置自然输出交互小组件。
+- **Host 端（自然触发，零显式工具调用，低延迟优先）**：
+  - 注入 `systemPrompt` 服务，通过 `ctx.systemPrompt.section(...)` 注册克制的系统引导，让模型在教学解释、公式/信号可视化、数据对比、测验复习、方案权衡等场景下，**无需用户点名工具**即可在正文任意位置自然输出紧凑的 ```` ```widget ```` 声明式 JSON。
+  - 明确限制：默认禁止主动输出 `widget-html` 或写入独立 `.html` 文件，仅当用户显式要求自定义 HTML 画布/物理模拟/小游戏时才允许使用 `widget-html`，且禁止输出 `<!DOCTYPE>/<html>/<head>/<body>` 整页骨架，控制在极简短片段内以保证响应速度。
   - 默认不再向新对话暴露 `render_widget` 工具，彻底消除“已调用工具”折叠区与双轮 LLM 往返延迟。
 - **Client 端（双轨 Markdown 围栏内联渲染 + 旧历史兼容）**：
   - 接管 `conversation.chat.markdown.fence` 插槽的 `widget`（声明式 JSON）与 `widget-html`（自由沙箱 HTML/SVG/Canvas/JS）两种围栏：
-    - `widget` 声明式原生组件引擎（内置无 `eval` 安全数学表达式解析器 + 高分屏 Canvas/SVG + 原生 React 交互），支持 8 类高频组件：`plot`（直角坐标/波形/频谱/对数波特图）、`polar`（极坐标/天线方向图/相量图）、`chart`（柱状/折线/饼图/散点）、`calculator`（滑块公式计算器与指标卡）、`quiz`（交互测验）、`flashcards`（翻转抽认卡）、`timeline`（交互时间线）、`compare`（可搜索/排序对比矩阵）。
+    - `widget` 声明式原生组件引擎（内置无 `eval` 安全数学表达式解析器 + 高分屏 Canvas/SVG + 原生 React 交互），支持 8 类高频组件：`plot`（直角坐标/波形/频谱/对数波特图/参数方程/等比轴散点与星座图）、`polar`（极坐标/天线方向图/相量图）、`chart`（柱状/折线/饼图/散点）、`calculator`（滑块公式计算器与指标卡）、`quiz`（交互测验）、`flashcards`（翻转抽认卡）、`timeline`（交互时间线）、`compare`（可搜索/排序对比矩阵）。
     - `widget-html` 沙箱组件：严格 `sandbox="allow-scripts"` + 离线 CSP + `ResizeObserver` 高度自适应 + 实底主题保护。
   - 保留对旧版 `render_widget` 历史记录的只读兼容（`turnTail` + 紧凑 `tool.call.toolview` 行），确保老对话不报错。
 - **CLI / Headless 降级**：Markdown 围栏本身即为可读 JSON/HTML，无前端时自然回退为普通代码块。
