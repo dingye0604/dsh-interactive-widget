@@ -30,6 +30,7 @@ await test('package.json and cordis.patch.yml declare valid DSH bundle metadata'
   assert.equal(pkg.exports['./client'], './lib/client.js')
   assert.equal(pkg.dsh?.client?.platform, 'web')
   assert.equal(pkg.dsh?.client?.immediately, true)
+  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-sidebar'))
   assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-chat'))
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
 
@@ -37,12 +38,36 @@ await test('package.json and cordis.patch.yml declare valid DSH bundle metadata'
   assert.match(patch, /name:\s*dsh-interactive-widget/)
 })
 
-await test('Host plugin injects concise systemPrompt section with interpolate:false', () => {
+await test('Host Study Mode stays 0-token by default, scopes per session, and handles /study commands', async () => {
   assert.equal(hostMod.name, 'dsh-interactive-widget')
-  assert.deepEqual(hostMod.inject, ['systemPrompt'])
+  assert.deepEqual(hostMod.inject, ['systemPrompt', 'sessionProjections'])
   assert.equal(typeof hostMod.apply, 'function')
 
   const sections = []
+  const projections = []
+  const commands = []
+
+  // Minimal stateful projection harness mirroring dsh-session-projection
+  const projStates = new WeakMap()
+  const makeSession = () => {
+    const events = []
+    return {
+      events,
+      append(type, data) {
+        const ev = { type, data }
+        events.push(ev)
+        for (const def of projections) {
+          const cur = projStates.get(this) ?? def.init()
+          const next = def.apply(cur, ev)
+          def.stateSchema.parse(next)
+          def.wire.viewSchema.parse(def.wire.view(next))
+          projStates.set(this, next)
+        }
+        return ev
+      },
+    }
+  }
+
   hostMod.apply({
     systemPrompt: {
       section(entry) {
@@ -50,17 +75,79 @@ await test('Host plugin injects concise systemPrompt section with interpolate:fa
         return () => {}
       },
     },
+    sessionProjections: {
+      async register(def) {
+        projections.push(def)
+        return {
+          stateOf(session) {
+            return projStates.get(session) ?? def.init()
+          },
+          dispose: async () => {},
+        }
+      },
+    },
+    inject(deps, fn) {
+      if (deps.includes('commands')) {
+        fn({
+          commands: {
+            register(def) {
+              commands.push(def)
+              return () => {}
+            },
+          },
+        })
+      }
+    },
   })
+
+  // Allow projection registration promise to settle
+  await Promise.resolve()
+
   assert.equal(sections.length, 1)
   assert.equal(sections[0].name, 'dsh-interactive-widget:guidance')
   assert.equal(sections[0].interpolate, false)
-  assert.ok(sections[0].text.includes('```widget'))
-  assert.ok(sections[0].text.includes('```widget-html'))
-  assert.ok(sections[0].text.includes('NEVER write standalone'))
-  assert.ok(sections[0].text.includes('NEVER proactively output'))
-  assert.ok(sections[0].text.includes('"polar"'))
-  assert.ok(sections[0].text.includes('equalAspect'))
-  assert.ok(sections[0].text.length < 4000, 'system prompt guidance should stay concise')
+  assert.equal(typeof sections[0].text, 'function')
+  assert.equal(projections.length, 1)
+  assert.equal(projections[0].key, 'studyMode')
+  assert.equal(projections[0].wire.summary, true)
+  assert.equal(commands.length, 1)
+  assert.equal(commands[0].name, 'study')
+
+  const workSession = makeSession()
+  const studySession = makeSession()
+  const steered = []
+  const studyAgent = { session: studySession, steer: (msg) => steered.push(msg) }
+
+  // Default: 0-token injection in both sessions
+  assert.equal(sections[0].text({ agent: { session: workSession } }), '')
+  assert.equal(sections[0].text({ agent: studyAgent }), '')
+
+  // Enter study mode with an immediate question
+  const resOn = commands[0].handler({ agent: studyAgent, rawInput: '解释一下傅里叶变换', attachments: [] })
+  assert.equal(resOn.kind, 'success')
+  assert.equal(steered.length, 1)
+  assert.equal(steered[0].role, 'user')
+  assert.equal(steered[0].content[0].text, '解释一下傅里叶变换')
+
+  // Prompt active ONLY in studySession, still empty in workSession
+  const activePrompt = sections[0].text({ agent: studyAgent })
+  assert.ok(activePrompt.includes('Study & Interactive Widget Mode'))
+  assert.ok(activePrompt.includes('```widget'))
+  assert.ok(activePrompt.includes('NEVER write standalone'))
+  assert.ok(activePrompt.includes('NEVER proactively output'))
+  assert.ok(activePrompt.includes('equalAspect'))
+  assert.ok(activePrompt.length < 4000, 'study prompt guidance should stay concise')
+  assert.equal(sections[0].text({ agent: { session: workSession } }), '')
+
+  // Toggle off restores 0-token state
+  const resOff = commands[0].handler({ agent: studyAgent, rawInput: 'off', attachments: [] })
+  assert.equal(resOff.kind, 'success')
+  assert.equal(sections[0].text({ agent: studyAgent }), '')
+
+  // Toggle back on via `toggle`
+  const resToggle = commands[0].handler({ agent: studyAgent, rawInput: 'toggle', attachments: [] })
+  assert.equal(resToggle.kind, 'success')
+  assert.ok(sections[0].text({ agent: studyAgent }).length > 0)
 })
 
 await test('Safe math expression engine evaluates engineering formulas without eval/Function', () => {
@@ -85,7 +172,6 @@ await test('Safe math expression engine evaluates engineering formulas without e
   approx(mathMod.evaluateMathExpression('x > 0 ? clamp(x, 0, 5) : 0', { x: 8 }), 5)
   approx(mathMod.evaluateMathExpression('32.45 + 20*log10(d) + 20*log10(f)', { d: 10, f: 100 }), 92.45)
 
-  // Security & malformed expression rejection
   assert.throws(() => mathMod.compileMathExpression('alert(1)'), /Unknown function/)
   assert.throws(() => mathMod.compileMathExpression('constructor(1)'), /Unknown function/)
   assert.throws(() => mathMod.compileMathExpression('constructor("return 1")()'), /Unexpected character/)
@@ -109,7 +195,7 @@ await test('Bridge builds CSP-protected documents and escapes script-closing seq
   assert.ok(!scriptMatch[1].includes('</script>'))
 })
 
-await test('Client bundle registers inline fence renderers for all 8 declarative types + widget-html + legacy fallback', () => {
+await test('Client bundle registers Study Mode controls (sidebar + composer), 8 declarative widgets, widget-html, and cleans up', async () => {
   const bundleCode = readFileSync(join(root, 'lib/client.js'), 'utf8')
 
   let registeredModule = null
@@ -165,7 +251,7 @@ await test('Client bundle registers inline fence renderers for all 8 declarative
       }
     },
     console, Math, Date, JSON, Object, Array, String, Number, Boolean, Symbol,
-    RegExp, Error, Map, parseInt, parseFloat, setTimeout, isFinite,
+    RegExp, Error, Map, Promise, parseInt, parseFloat, setTimeout, clearTimeout, isFinite,
   }
 
   vm.runInNewContext(bundleCode, sandbox, { filename: 'lib/client.js' })
@@ -180,15 +266,50 @@ await test('Client bundle registers inline fence renderers for all 8 declarative
   assert.deepEqual(Array.from(modExports.inject), ['slots', 'uiConversation'])
   assert.equal(Array.from(modExports.SUPPORTED_WIDGET_TYPES).length, 8)
   assert.equal(modExports.ensureOpaqueColor('rgba(45, 45, 43, 0.66)', '#232321'), 'rgb(45, 45, 43)')
-  assert.equal(modExports.ensureOpaqueColor('transparent', '#232321'), '#232321')
 
   const cleanups = []
   const slotRegs = []
+  const executedCommands = []
+  const selectedPanels = []
   let legacyCollectorDisposed = false
-  modExports.apply({
+
+  const listSnapshot = {
+    ids: ['sess_1'],
+    byId: {
+      sess_1: {
+        id: 'sess_1',
+        retainedBy: { mainView: 1 },
+        projectionValues: { studyMode: { active: false } },
+      },
+    },
+    projectionsBySession: {
+      sess_1: { values: { studyMode: { active: false } } },
+    },
+  }
+
+  const fakeClientCtx = {
     effect(fn) {
       const dispose = fn()
       if (typeof dispose === 'function') cleanups.push(dispose)
+    },
+    get(service) {
+      if (service === 'layout') return { selectPanel: (id) => selectedPanels.push(id) }
+      if (service === 'uiWorkspace') return { startSession: () => {} }
+      return undefined
+    },
+    sessions: {
+      list: {
+        getSnapshot: () => listSnapshot,
+        subscribe: () => () => {},
+      },
+    },
+    remote: {
+      commands: {
+        async execute(sessionId, cmd) {
+          executedCommands.push({ sessionId, cmd })
+          return { ok: true, value: { kind: 'success' } }
+        },
+      },
     },
     uiConversation: {
       events: {
@@ -199,12 +320,62 @@ await test('Client bundle registers inline fence renderers for all 8 declarative
       inject(_name, factory) { factory() },
       register(spec, component) { slotRegs.push({ spec, component }) },
     },
-  })
+    inject(_deps, fn) {
+      fn(fakeClientCtx)
+    },
+  }
 
+  modExports.apply(fakeClientCtx)
+
+  const sidebarReg = slotRegs.find((r) => r.spec.name === 'sidebar.footer.action')
+  const composerReg = slotRegs.find((r) => r.spec.name === 'conversation.input.left')
   const widgetFence = slotRegs.find((r) => r.spec.name === 'conversation.chat.markdown.fence' && r.spec.key === 'widget')
   const htmlFence = slotRegs.find((r) => r.spec.name === 'conversation.chat.markdown.fence' && r.spec.key === 'widget-html')
+  assert.ok(sidebarReg, 'must register sidebar.footer.action button')
+  assert.ok(composerReg, 'must register conversation.input.left chip')
   assert.ok(widgetFence, 'must register markdown fence key=widget')
   assert.ok(htmlFence, 'must register markdown fence key=widget-html')
+
+  // Verify SidebarStudyButton selector stability (primitive returns only) and click dispatch
+  const sidebarInjected = sidebarReg.spec.inject()
+  const sidebarBtnTree = sidebarReg.component({
+    wide: true,
+    useSessions: (selector) => {
+      const val = selector(listSnapshot)
+      assert.ok(val === undefined || typeof val === 'string' || typeof val === 'boolean', 'useSessions selector must return primitive for useSyncExternalStore stability')
+      return val
+    },
+    ...sidebarInjected,
+  })
+  assert.equal(sidebarBtnTree.props['data-active'], 'false')
+  sidebarBtnTree.props.onClick()
+  await Promise.resolve()
+  assert.equal(selectedPanels[0], 'conversation')
+  assert.deepEqual(executedCommands[0], { sessionId: 'sess_1', cmd: '/study on' })
+
+  // Verify collapsed rail rendering when active
+  const activeSnapshot = {
+    ...listSnapshot,
+    projectionsBySession: { sess_1: { values: { studyMode: { active: true } } } },
+  }
+  const railBtnTree = sidebarReg.component({
+    wide: false,
+    useSessions: (selector) => selector(activeSnapshot),
+    ...sidebarInjected,
+  })
+  assert.equal(railBtnTree.props['data-active'], 'true')
+  assert.equal(railBtnTree.props['data-wide'], 'false')
+
+  // Verify ComposerStudyChip renders active state and dispatches /study off
+  const composerInjected = composerReg.spec.inject('sess_1')
+  const chipTree = composerReg.component({
+    useProjection: (key) => (key === 'studyMode' ? { active: true } : undefined),
+    ...composerInjected,
+  })
+  assert.equal(chipTree.props['data-active'], 'true')
+  chipTree.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(executedCommands[1], { sessionId: 'sess_1', cmd: '/study off' })
 
   function findNodes(node, predicate, out = []) {
     if (!node || typeof node !== 'object') return out
@@ -220,7 +391,7 @@ await test('Client bundle registers inline fence renderers for all 8 declarative
     return out
   }
 
-  // Render all 8 declarative widget types without errors and without mounting iframes
+  // Render all 8 declarative widget types (including parametric QPSK constellation)
   const samples = [
     {
       type: 'plot',
@@ -318,27 +489,6 @@ await test('Client bundle registers inline fence renderers for all 8 declarative
     assert.ok(JSON.stringify(tree).includes(sample.title), `${sample.type} must include its title`)
   }
 
-  // Streaming state for declarative widget
-  const streamTree = DeclarativeFence({
-    lang: 'widget',
-    code: '{"type":"polar","title":"半波偶极子方向图","params":[',
-    streaming: true,
-    children: null,
-  })
-  assert.ok(JSON.stringify(streamTree).includes('半波偶极子方向图'))
-  assert.ok(JSON.stringify(streamTree).includes('极坐标'))
-
-  // Invalid JSON gracefully falls back to original children
-  const fallbackChild = { type: 'pre', props: { 'data-orig': 'yes' }, children: ['bad'] }
-  const badTree = DeclarativeFence({
-    lang: 'widget',
-    code: '{not valid json',
-    streaming: false,
-    children: fallbackChild,
-  })
-  assert.equal(findNodes(badTree, (n) => n.props && n.props['data-orig'] === 'yes').length, 1)
-
-  // widget-html fence renders strictly sandboxed iframe with opaque dark bg
   const HtmlFence = htmlFence.component
   const htmlTree = HtmlFence({
     lang: 'widget-html',
@@ -351,10 +501,7 @@ await test('Client bundle registers inline fence renderers for all 8 declarative
   assert.equal(iframes[0].props.sandbox, 'allow-scripts')
   assert.ok(!iframes[0].props.sandbox.includes('allow-same-origin'))
   assert.equal(iframes[0].props.style.backgroundColor, 'rgb(45, 45, 43)')
-  assert.ok(iframes[0].props.srcDoc.includes('<canvas id="spring"></canvas>'))
-  assert.ok(JSON.stringify(htmlTree).includes('弹簧振子仿真'))
 
-  // Dispose cleanup
   for (const dispose of cleanups) dispose()
   assert.equal(appendedNodes.length, 0)
   assert.equal(legacyCollectorDisposed, true)

@@ -26,6 +26,7 @@ window.__ModuleLoader__.load({
     const PKG = 'dsh-interactive-widget'
     const TOOL_NAME = __TOOL_NAME__
     const TURN_DATA_KEY = 'interactiveWidgets'
+    const STUDY_PROJECTION_KEY = 'studyMode'
     const MESSAGE_CHANNEL = __MESSAGE_CHANNEL__
     const MIN_HEIGHT = __MIN_HEIGHT__
     const MAX_HEIGHT = __MAX_HEIGHT__
@@ -618,6 +619,143 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ----------------------------------------------------------------------
+     * Study Mode UI controls: sidebar button + composer toggle chip
+     * ---------------------------------------------------------------------- */
+    function StudyModeIcon({ size }) {
+      const s = size || 16
+      return h('svg', {
+        width: s,
+        height: s,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.85,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      },
+        h('path', { d: 'M2 6.5A2.5 2.5 0 0 1 4.5 4H10a3 3 0 0 1 3 3v12.5a2 2 0 0 0-2-2H4.5A2.5 2.5 0 0 1 2 15V6.5Z' }),
+        h('path', { d: 'M22 6.5A2.5 2.5 0 0 0 19.5 4H14a3 3 0 0 0-3 3v12.5a2 2 0 0 1 2-2h6.5A2.5 2.5 0 0 0 22 15V6.5Z' }),
+      )
+    }
+
+    function readActiveMainSession(listState) {
+      if (!listState || !listState.byId) return null
+      const values = Object.values(listState.byId)
+      for (let i = 0; i < values.length; i++) {
+        const s = values[i]
+        if (s && s.retainedBy && (s.retainedBy.mainView || 0) > 0) {
+          return s
+        }
+      }
+      return null
+    }
+
+    function readStudyActiveFromList(listState, session) {
+      if (!listState || !session) return false
+      const projEntry = listState.projectionsBySession && listState.projectionsBySession[session.id]
+      const fromMap = projEntry && projEntry.values && projEntry.values[STUDY_PROJECTION_KEY]
+      if (fromMap && typeof fromMap.active === 'boolean') return fromMap.active
+      const fromSummary = session.projectionValues && session.projectionValues[STUDY_PROJECTION_KEY]
+      if (fromSummary && typeof fromSummary.active === 'boolean') return fromSummary.active
+      return false
+    }
+
+    function SidebarStudyButton({ wide, useSessions, toggleStudyMode }) {
+      const sessionId = useSessions((snapshot) => {
+        const activeSession = readActiveMainSession(snapshot)
+        return activeSession ? activeSession.id : undefined
+      })
+      const active = useSessions((snapshot) => {
+        const activeSession = readActiveMainSession(snapshot)
+        return readStudyActiveFromList(snapshot, activeSession)
+      })
+      const [busy, setBusy] = useState(false)
+      const [errorTip, setErrorTip] = useState('')
+
+      const onClick = () => {
+        if (busy) return
+        setBusy(true)
+        setErrorTip('')
+        Promise.resolve(toggleStudyMode(sessionId, active))
+          .then((err) => {
+            if (typeof err === 'string' && err) setErrorTip(err)
+          })
+          .catch((err) => {
+            setErrorTip(err && err.message ? err.message : '切换学习模式失败')
+          })
+          .finally(() => {
+            setBusy(false)
+          })
+      }
+
+      const label = active ? '学习模式（已开启，点击退出）' : '进入学习模式（启用交互小组件）'
+
+      return h('button', {
+        type: 'button',
+        className: 'dsh-study-sidebar-btn',
+        'data-active': active ? 'true' : 'false',
+        'data-wide': wide ? 'true' : 'false',
+        'aria-pressed': active ? 'true' : 'false',
+        'aria-label': label,
+        title: errorTip || label,
+        disabled: busy,
+        onClick,
+      },
+        h('span', { className: 'dsh-study-sidebar-lead' },
+          h(StudyModeIcon, { size: wide ? 16 : 18 }),
+          wide ? h('span', { className: 'dsh-study-sidebar-label' }, '学习模式') : null,
+        ),
+        wide
+          ? h('span', { className: 'dsh-study-sidebar-pill' },
+            active ? h('span', { className: 'dsh-study-dot' }) : null,
+            busy ? '切换中' : (active ? '已开启' : '关闭'),
+          )
+          : (active ? h('span', { className: 'dsh-study-rail-dot', 'aria-hidden': 'true' }) : null),
+      )
+    }
+
+    function ComposerStudyChip({ useProjection, toggleSessionStudy }) {
+      const projection = typeof useProjection === 'function' ? useProjection(STUDY_PROJECTION_KEY) : undefined
+      const active = Boolean(projection && projection.active)
+      const [busy, setBusy] = useState(false)
+      const [errorTip, setErrorTip] = useState('')
+
+      const onClick = () => {
+        if (busy) return
+        setBusy(true)
+        setErrorTip('')
+        Promise.resolve(toggleSessionStudy(active))
+          .then((err) => {
+            if (typeof err === 'string' && err) setErrorTip(err)
+          })
+          .catch((err) => {
+            setErrorTip(err && err.message ? err.message : '切换学习模式失败')
+          })
+          .finally(() => {
+            setBusy(false)
+          })
+      }
+
+      const tip = errorTip || (active
+        ? '学习模式已开启（点击退出，恢复默认模式）'
+        : '点击进入学习模式（启用交互小组件与学习伴侣引导）')
+
+      return h('button', {
+        type: 'button',
+        className: 'dsh-study-composer-chip',
+        'data-active': active ? 'true' : 'false',
+        'aria-pressed': active ? 'true' : 'false',
+        title: tip,
+        disabled: busy,
+        onClick,
+      },
+        h(StudyModeIcon, { size: 13 }),
+        h('span', null, active ? '学习中' : '学习模式'),
+      )
+    }
+
     const inject = ['slots', 'uiConversation']
 
     function apply(ctx) {
@@ -631,7 +769,7 @@ window.__ModuleLoader__.load({
         return () => { tag.remove() }
       }, 'interactive-widget: stylesheet')
 
-      // Primary inline Markdown fences (natural ChatGPT-like experience)
+      // Primary inline Markdown fences (always mounted so past widgets stay interactive)
       ctx.slots.inject('conversation.chat.markdown.fence', () =>
         ctx.slots.register(
           { name: 'conversation.chat.markdown.fence', key: 'widget', id: `${PKG}/fence/widget` },
@@ -644,6 +782,87 @@ window.__ModuleLoader__.load({
           HtmlWidgetFence,
         )
       )
+
+      // Study Mode UI controls (activated once sessions + remote.commands are ready)
+      const mountStudyControls = (modeCtx) => {
+        const execStudy = async (sessionId, targetActive) => {
+          const cmd = targetActive ? '/study on' : '/study off'
+          const res = await modeCtx.remote.commands.execute(sessionId, cmd, [])
+          if (!res || !res.ok) {
+            return res && res.error ? `${res.error.message} (${res.error.code})` : 'Failed to toggle study mode'
+          }
+          return null
+        }
+
+        const waitForMainSession = (timeoutMs) => new Promise((resolve) => {
+          const existing = readActiveMainSession(modeCtx.sessions.list.getSnapshot())
+          if (existing) {
+            resolve(existing.id)
+            return
+          }
+          let done = false
+          let unsub = null
+          const timer = setTimeout(() => {
+            if (done) return
+            done = true
+            if (typeof unsub === 'function') unsub()
+            resolve(undefined)
+          }, timeoutMs)
+          unsub = modeCtx.sessions.list.subscribe(() => {
+            if (done) return
+            const found = readActiveMainSession(modeCtx.sessions.list.getSnapshot())
+            if (found) {
+              done = true
+              clearTimeout(timer)
+              if (typeof unsub === 'function') unsub()
+              resolve(found.id)
+            }
+          })
+        })
+
+        modeCtx.slots.inject('sidebar.footer.action', () =>
+          modeCtx.slots.register({
+            name: 'sidebar.footer.action',
+            id: `${PKG}/sidebar/study-mode`,
+            inject: () => ({
+              toggleStudyMode: async (sessionId, currentActive) => {
+                const layout = modeCtx.get && modeCtx.get('layout')
+                if (layout && typeof layout.selectPanel === 'function') {
+                  layout.selectPanel('conversation')
+                }
+                if (sessionId) {
+                  return execStudy(sessionId, !currentActive)
+                }
+                const workspace = modeCtx.get && modeCtx.get('uiWorkspace')
+                if (workspace && typeof workspace.startSession === 'function') {
+                  workspace.startSession()
+                  const createdId = await waitForMainSession(3000)
+                  if (createdId) {
+                    return execStudy(createdId, true)
+                  }
+                }
+                return '请先打开或新建一个对话会话'
+              },
+            }),
+          }, SidebarStudyButton)
+        )
+
+        modeCtx.slots.inject('conversation.input.left', () =>
+          modeCtx.slots.register({
+            name: 'conversation.input.left',
+            id: `${PKG}/composer/study-mode`,
+            inject: (sessionId) => ({
+              toggleSessionStudy: (currentActive) => execStudy(sessionId, !currentActive),
+            }),
+          }, ComposerStudyChip)
+        )
+      }
+
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['sessions', 'remote', 'remote.commands'], mountStudyControls)
+      } else if (ctx.sessions && ctx.remote && ctx.remote.commands) {
+        mountStudyControls(ctx)
+      }
 
       // Read-only legacy compatibility for historical render_widget sessions
       ctx.effect(() => {
@@ -669,6 +888,8 @@ window.__ModuleLoader__.load({
     exports.inject = inject
     exports.DeclarativeWidgetFence = DeclarativeWidgetFence
     exports.HtmlWidgetFence = HtmlWidgetFence
+    exports.SidebarStudyButton = SidebarStudyButton
+    exports.ComposerStudyChip = ComposerStudyChip
     exports.legacyWidgetTurnDefinition = legacyWidgetTurnDefinition
     exports.LegacyTurnTail = LegacyTurnTail
     exports.ensureOpaqueColor = ensureOpaqueColor
