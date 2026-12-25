@@ -144,7 +144,9 @@ await test('Host binds exclusively to Chat preset (required:true context), defau
   assert.ok(chatText.includes('equalAspect'))
   assert.ok(chatText.includes('"stem"'), 'prompt must document stem chartType for spectra')
   assert.ok(chatText.includes('NEVER use `"bar"`'), 'prompt must explicitly forbid bar charts for spectra')
-  assert.ok(chatText.length < 3600, 'chat context prompt should stay compact')
+  assert.ok(chatText.includes('"diagram"'), 'prompt must document native diagram widget')
+  assert.ok(chatText.includes('finance/economics') && chatText.includes('history/humanities'), 'prompt must guide cross-domain widget usage')
+  assert.ok(chatText.length < 3600, `chat context prompt should stay compact (got ${chatText.length})`)
 
   // Running /widget in Standard mode returns clear error and never enables injection
   const stdCmd = commands[0].handler({ agent: stdAgent, rawInput: 'on' })
@@ -208,7 +210,7 @@ await test('Bridge builds CSP-protected documents and escapes script-closing seq
   assert.ok(!scriptMatch[1].includes('</script>'))
 })
 
-await test('Client hides composer chip outside Chat mode, shows default-ON chip in Chat mode, mounts no sidebar button, renders all 8 widgets', async () => {
+await test('Client hides composer chip outside Chat mode, shows default-ON chip in Chat mode, mounts no sidebar button, renders all 9 widgets', async () => {
   const bundleCode = readFileSync(join(root, 'lib/client.js'), 'utf8')
 
   let registeredModule = null
@@ -268,7 +270,7 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
       }
     },
     console, Math, Date, JSON, Object, Array, String, Number, Boolean, Symbol,
-    RegExp, Error, Map, Promise, parseInt, parseFloat, setTimeout, clearTimeout, isFinite,
+    RegExp, Error, Map, Set, Promise, parseInt, parseFloat, setTimeout, clearTimeout, isFinite,
   }
 
   vm.runInNewContext(bundleCode, sandbox, { filename: 'lib/client.js' })
@@ -281,7 +283,8 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
   })
 
   assert.deepEqual(Array.from(modExports.inject), ['slots', 'uiConversation'])
-  assert.equal(Array.from(modExports.SUPPORTED_WIDGET_TYPES).length, 8)
+  assert.equal(Array.from(modExports.SUPPORTED_WIDGET_TYPES).length, 9)
+  assert.ok(Array.from(modExports.SUPPORTED_WIDGET_TYPES).includes('diagram'))
   assert.equal(modExports.ensureOpaqueColor('rgba(45, 45, 43, 0.66)', '#232321'), 'rgb(45, 45, 43)')
 
   // Verify niceScale eliminates awkward ticks like 0.28 / 0.56 / 0.84 / 1.12
@@ -289,6 +292,56 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
   assert.deepEqual(Array.from(spectrumScale.ticks), [0, 0.25, 0.5, 0.75, 1, 1.25])
   const fixedTicks = modExports.niceTicksInRange(0, 1.5, 5)
   assert.deepEqual(Array.from(fixedTicks), [0, 0.5, 1, 1.5])
+
+  // Verify diagram layout engine handles branching, cycles, self-loops, and zero node overlap in both LR and TD
+  const cyclicDiagramSpec = {
+    type: 'diagram',
+    title: 'HTTP 请求与鉴权流程',
+    nodes: [
+      { id: 'client', label: '浏览器', sub: '发起请求', group: '前端', kind: 'start', detail: '组装 HTTP 请求头' },
+      { id: 'cdn', label: 'CDN 边缘缓存', group: '网关', kind: 'decision' },
+      { id: 'auth', label: 'Token 校验', group: '后端', kind: 'decision' },
+      { id: 'api', label: '业务服务', group: '后端', kind: 'process' },
+      { id: 'db', label: '数据库', group: '存储', kind: 'data' },
+      { id: 'err', label: '401 重试登录', group: '前端', kind: 'end' },
+    ],
+    edges: [
+      { from: 'client', to: 'cdn', label: 'HTTPS' },
+      { from: 'cdn', to: 'client', label: '缓存命中', style: 'dashed' },
+      { from: 'cdn', to: 'auth', label: '回源' },
+      { from: 'auth', to: 'api', label: '通过' },
+      { from: 'auth', to: 'err', label: '失效', style: 'dashed' },
+      { from: 'err', to: 'client', label: '刷新令牌', style: 'dashed' },
+      { from: 'api', to: 'db', label: '读写' },
+      { from: 'api', to: 'api', label: '内部重试', style: 'dashed' },
+    ],
+  }
+  for (const dir of ['LR', 'TD']) {
+    const layout = modExports.computeDiagramLayout(cyclicDiagramSpec, ['#4d6bfe', '#e09145', '#2ea885', '#9a6bff', '#e05a6d'], dir)
+    assert.equal(layout.direction, dir)
+    assert.equal(layout.nodes.length, 6)
+    assert.equal(layout.edges.length, 8)
+    assert.ok(layout.svgW >= 240 && layout.svgH >= 120)
+    for (const e of layout.edges) {
+      assert.match(e.path, /^M\s/, `edge ${e.from}->${e.to} must produce valid SVG path`)
+      assert.ok(Number.isFinite(e.labelX) && Number.isFinite(e.labelY))
+    }
+    for (let i = 0; i < layout.nodes.length; i++) {
+      for (let j = i + 1; j < layout.nodes.length; j++) {
+        const a = layout.nodes[i]
+        const b = layout.nodes[j]
+        const overlap = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        assert.equal(overlap, false, `${dir} layout nodes ${a.id} and ${b.id} must not overlap`)
+      }
+    }
+  }
+  // Alias tolerance: source/target & auto-synthesized missing node
+  const aliasLayout = modExports.computeDiagramLayout({
+    nodes: [{ id: 'a', label: '起点' }],
+    edges: [{ source: 'a', target: 'b', label: '推导' }],
+  })
+  assert.equal(aliasLayout.nodes.length, 2)
+  assert.equal(aliasLayout.edges.length, 1)
 
   const cleanups = []
   const slotRegs = []
@@ -485,6 +538,7 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
       rows: [['抗噪能力', '弱', '强'], ['带宽占用', '窄', '宽']],
       highlightCol: 2,
     },
+    cyclicDiagramSpec,
   ]
 
   const DeclarativeFence = widgetFence.component
@@ -500,6 +554,12 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
     assert.ok(serialized.includes(sample.title), `${sample.type} must include its title`)
     if (sample.type === 'chart' && sample.chartType === 'stem') {
       assert.ok(serialized.includes('频谱 / 离散图'), 'stem chart must display spectrum badge')
+    }
+    if (sample.type === 'diagram') {
+      assert.ok(serialized.includes('流程 / 关系图'), 'diagram must display diagram badge')
+      assert.equal(findNodes(tree, (n) => n.type === 'svg').length, 1, 'diagram must render an inline SVG')
+      assert.ok(findNodes(tree, (n) => n.type === 'marker').length >= 2, 'diagram must define arrow markers')
+      assert.ok(serialized.includes('CDN 边缘缓存') && serialized.includes('回源'), 'diagram must render node and edge labels')
     }
   }
 

@@ -637,6 +637,113 @@
   color: var(--dsh-widget-muted, #646a73);
 }
 
+/* Diagram (flowchart / state machine / architecture / concept map) */
+.dsh-w-diagram-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dsh-w-diagram-groups {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsh-w-diagram-groups .dsh-w-legend-btn[data-active="true"] {
+  border-color: var(--dsh-widget-accent, #4d6bfe);
+  box-shadow: inset 0 0 0 1px var(--dsh-widget-accent, #4d6bfe);
+}
+
+.dsh-w-diagram-hint {
+  font-size: 12px;
+  color: var(--dsh-widget-muted, #646a73);
+}
+
+.dsh-w-diagram-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dsh-w-diagram-stage {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.14));
+  background: var(--dsh-widget-card-bg, #ffffff);
+  padding: 8px 6px;
+  display: flex;
+  justify-content: center;
+}
+
+.dsh-w-diagram-svg {
+  display: block;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.dsh-w-diagram-node {
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+
+.dsh-w-diagram-inspector {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--dsh-widget-header-bg, rgba(128, 128, 128, 0.06));
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dsh-w-diagram-inspector-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 13px;
+}
+
+.dsh-w-diagram-sub {
+  font-size: 12px;
+  color: var(--dsh-widget-muted, #646a73);
+}
+
+.dsh-w-diagram-detail {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--dsh-widget-text, #1f2329);
+  white-space: pre-wrap;
+}
+
+.dsh-w-diagram-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsh-w-diagram-link-pill {
+  appearance: none;
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+  background: var(--dsh-widget-card-bg, #ffffff);
+  color: var(--dsh-widget-text, #1f2329);
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.dsh-w-diagram-link-pill:hover {
+  border-color: var(--dsh-widget-accent, #4d6bfe);
+  color: var(--dsh-widget-accent, #4d6bfe);
+}
+
 /* Legacy compact tool-trace row & fallback banners */
 .dsh-widget-trace-row {
   margin: 4px 0;

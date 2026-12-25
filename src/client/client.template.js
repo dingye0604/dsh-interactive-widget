@@ -5,7 +5,7 @@
  *
  * Primary inline surfaces (`conversation.chat.markdown.fence`):
  *   - `widget`      — native HiDPI declarative engine (plot, polar, chart,
- *                     calculator, quiz, flashcards, timeline, compare)
+ *                     calculator, quiz, flashcards, timeline, compare, diagram)
  *   - `widget-html` — strictly sandboxed HTML/SVG/Canvas/JS fallback
  *
  * Legacy compatibility:
@@ -38,7 +38,7 @@ window.__ModuleLoader__.load({
     __BRIDGE_SOURCE__
     __DECLARATIVE_WIDGETS_SOURCE__
 
-    const { renderDeclarativeBody, niceScale, niceTicksInRange } = createDeclarativeWidgets(React, {
+    const { renderDeclarativeBody, niceScale, niceTicksInRange, computeDiagramLayout } = createDeclarativeWidgets(React, {
       compileMathExpression,
       evaluateMathExpression,
     })
@@ -52,6 +52,7 @@ window.__ModuleLoader__.load({
       flashcards: '抽认卡',
       timeline: '时间线',
       compare: '对比矩阵',
+      diagram: '流程 / 关系图',
     }
 
     function clampHeight(value) {
@@ -795,6 +796,7 @@ window.__ModuleLoader__.load({
     exports.SUPPORTED_WIDGET_TYPES = SUPPORTED_WIDGET_TYPES
     exports.niceScale = niceScale
     exports.niceTicksInRange = niceTicksInRange
+    exports.computeDiagramLayout = computeDiagramLayout
     return module.exports
   },
 })
