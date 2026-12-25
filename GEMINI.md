@@ -12,7 +12,7 @@
 - **Client 端（仅聊天模式展示轻巧开关 · 围栏渲染器常驻后台）**：
   - **聊天模式专属开关**：仅在 `agentPreset === 'chat'` 的会话中，于输入框左下角（`conversation.input.left`）显示轻巧的「小组件」胶囊开关（默认高亮开启，点击一键在当前聊天会话切换开/关）；在非聊天模式下完全隐藏，不占侧边栏位置。
   - **常驻渲染器**（无论切到哪个历史会话或关闭开关，历史小组件始终可交互）：
-    - `conversation.chat.markdown.fence` 接管 `widget`（8 类原生声明式组件：`plot` 含对数波特图/频谱/参数方程/等比轴散点星座图、`polar` 含 dB 方向图/相量、`chart`、`calculator`、`quiz`、`flashcards`、`timeline`、`compare`）和 `widget-html`（按需自由 HTML 沙箱）。
+    - `conversation.chat.markdown.fence` 接管 `widget`（8 类原生声明式组件：`plot` 含对数波特图/频谱/参数方程/等比轴散点星座图、`polar` 含 dB 方向图/相量、`chart` 含离散频谱图 `stem`/柱状/折线/环形/散点及自动整洁刻度、`calculator`、`quiz`、`flashcards`、`timeline`、`compare`）和 `widget-html`（按需自由 HTML 沙箱）。
     - 保留对旧版 `render_widget` 历史记录的只读兼容（`turnTail` + 紧凑 `tool.call.toolview` 行）。
 - **CLI / Headless 降级**：Markdown 围栏本身为可读 JSON/HTML，无前端时自然回退为普通代码块。
 

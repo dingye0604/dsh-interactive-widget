@@ -142,6 +142,8 @@ await test('Host binds exclusively to Chat preset (required:true context), defau
   assert.ok(chatText.includes('```widget'))
   assert.ok(chatText.includes('NEVER proactively output'))
   assert.ok(chatText.includes('equalAspect'))
+  assert.ok(chatText.includes('"stem"'), 'prompt must document stem chartType for spectra')
+  assert.ok(chatText.includes('NEVER use `"bar"`'), 'prompt must explicitly forbid bar charts for spectra')
   assert.ok(chatText.length < 3600, 'chat context prompt should stay compact')
 
   // Running /widget in Standard mode returns clear error and never enables injection
@@ -221,6 +223,10 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
     },
   }
 
+  const hookHandlers = {
+    useEffect() {},
+  }
+
   const fakeReact = {
     Fragment: Symbol('Fragment'),
     createElement(type, props, ...children) {
@@ -230,7 +236,7 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
       const val = typeof init === 'function' ? init() : init
       return [val, () => {}]
     },
-    useEffect() {},
+    useEffect(fn, deps) { return hookHandlers.useEffect(fn, deps) },
     useMemo(fn) { return fn() },
     useCallback(fn) { return fn },
     useRef(init) { return { current: init } },
@@ -277,6 +283,12 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
   assert.deepEqual(Array.from(modExports.inject), ['slots', 'uiConversation'])
   assert.equal(Array.from(modExports.SUPPORTED_WIDGET_TYPES).length, 8)
   assert.equal(modExports.ensureOpaqueColor('rgba(45, 45, 43, 0.66)', '#232321'), 'rgb(45, 45, 43)')
+
+  // Verify niceScale eliminates awkward ticks like 0.28 / 0.56 / 0.84 / 1.12
+  const spectrumScale = modExports.niceScale(0, 1.14, 5)
+  assert.deepEqual(Array.from(spectrumScale.ticks), [0, 0.25, 0.5, 0.75, 1, 1.25])
+  const fixedTicks = modExports.niceTicksInRange(0, 1.5, 5)
+  assert.deepEqual(Array.from(fixedTicks), [0, 0.5, 1, 1.5])
 
   const cleanups = []
   const slotRegs = []
@@ -420,6 +432,20 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
     },
     {
       type: 'chart',
+      title: '频域：信号的“配料表”',
+      chartType: 'stem',
+      params: [
+        { name: 'a1', label: '1 Hz 振幅', min: 0, max: 1, step: 0.1, value: 1 },
+        { name: 'a2', label: '2 Hz 振幅', min: 0, max: 1, step: 0.1, value: 0.5 },
+        { name: 'a3', label: '3 Hz 振幅', min: 0, max: 1, step: 0.1, value: 1 },
+        { name: 'a4', label: '4 Hz 振幅', min: 0, max: 1, step: 0.1, value: 0.25 },
+      ],
+      labels: ['1 Hz', '2 Hz', '3 Hz', '4 Hz'],
+      datasets: [{ label: '振幅 |F|', valueExprs: ['a1', 'a2', 'a3', 'a4'] }],
+      metrics: [{ label: '总幅度和', expr: 'a1+a2+a3+a4', precision: 2 }],
+    },
+    {
+      type: 'chart',
       title: '频段损耗对比',
       chartType: 'bar',
       labels: ['900MHz', '2.4GHz', '5.8GHz'],
@@ -470,8 +496,76 @@ await test('Client hides composer chip outside Chat mode, shows default-ON chip 
       children: { type: 'pre', props: {}, children: [] },
     })
     assert.equal(findNodes(tree, (n) => n.type === 'iframe').length, 0, `${sample.type} must render natively without iframe`)
-    assert.ok(JSON.stringify(tree).includes(sample.title), `${sample.type} must include its title`)
+    const serialized = JSON.stringify(tree)
+    assert.ok(serialized.includes(sample.title), `${sample.type} must include its title`)
+    if (sample.type === 'chart' && sample.chartType === 'stem') {
+      assert.ok(serialized.includes('频谱 / 离散图'), 'stem chart must display spectrum badge')
+    }
   }
+
+  // Execute actual Canvas 2D draw loops for chart(stem), chart(bar), and plot(stem)
+  function runCanvasDraw(specObj) {
+    const ops = { texts: [], arcs: 0, quadCurves: 0, lines: 0 }
+    const fakeCtx2d = {
+      scale() {},
+      fillRect() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() { ops.lines += 1 },
+      quadraticCurveTo() { ops.quadCurves += 1 },
+      arc() { ops.arcs += 1 },
+      stroke() {},
+      fill() {},
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      rect() {},
+      clip() {},
+      setLineDash() {},
+      fillText(txt) { ops.texts.push(String(txt)) },
+    }
+    const fakeCanvas = { width: 0, height: 0, getContext: () => fakeCtx2d }
+    const effects = []
+    const prevUseEffect = hookHandlers.useEffect
+    hookHandlers.useEffect = (fn) => { effects.push(fn) }
+    try {
+      const tree = DeclarativeFence({
+        lang: 'widget',
+        code: JSON.stringify(specObj),
+        streaming: false,
+        children: null,
+      })
+      const canvases = findNodes(tree, (n) => n.type === 'canvas')
+      for (const c of canvases) {
+        if (c.props && c.props.ref) c.props.ref.current = fakeCanvas
+      }
+      for (const fn of effects) fn()
+    } finally {
+      hookHandlers.useEffect = prevUseEffect
+    }
+    return ops
+  }
+
+  const stemOps = runCanvasDraw(samples.find((s) => s.type === 'chart' && s.chartType === 'stem'))
+  assert.ok(stemOps.arcs >= 4, 'stem spectrum must draw impulse dots for each frequency bin')
+  assert.ok(stemOps.texts.includes('0.25') && stemOps.texts.includes('1.25'), 'stem spectrum must render clean Nice Ticks')
+  assert.ok(!stemOps.texts.includes('0.28') && !stemOps.texts.includes('1.12'), 'must not emit awkward 0.28/1.12 ticks')
+  assert.ok(stemOps.texts.includes('1 Hz') && stemOps.texts.includes('4 Hz'), 'stem spectrum must draw frequency labels')
+
+  const barOps = runCanvasDraw(samples.find((s) => s.type === 'chart' && s.chartType === 'bar'))
+  assert.ok(barOps.quadCurves >= 6, 'bar chart must draw top-rounded bars')
+  assert.ok(barOps.texts.includes('25') && barOps.texts.includes('125'), 'bar chart must render clean Nice Ticks')
+
+  const plotStemOps = runCanvasDraw({
+    type: 'plot',
+    title: '离散幅度谱',
+    x: { min: 0, max: 5, label: 'f (Hz)' },
+    series: [{ label: '|X(f)|', style: 'stem', points: [[1, 1], [2, 0.5], [3, 1], [4, 0.25]] }],
+  })
+  assert.ok(plotStemOps.arcs >= 4, 'plot stem mode must draw impulse dots')
+  assert.ok(plotStemOps.texts.includes('0') && plotStemOps.texts.includes('0.25'), 'plot stem must include y=0 baseline and nice ticks')
 
   const HtmlFence = htmlFence.component
   const htmlTree = HtmlFence({

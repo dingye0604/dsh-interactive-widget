@@ -17,7 +17,8 @@ You can embed fast, live interactive visuals directly inside your Markdown reply
 
 ### Speed & selection rules
 - **Always default to compact \`\`\`widget JSON** (10–30 lines) so replies stay fast.
-- Proactively add \`\`\`widget when interactivity makes an explanation noticeably clearer: waveforms, Bode/polar/antenna plots, constellations, trajectories, formulas/calculators, numeric charts, quizzes, flashcards, timelines, or comparison tables. Skip widgets for simple factual Q&A or casual chat.
+- Proactively add \`\`\`widget when interactivity makes an explanation noticeably clearer: waveforms, spectra, Bode/polar/antenna plots, constellations, trajectories, formulas/calculators, numeric charts, quizzes, flashcards, timelines, or comparison tables. Skip widgets for simple factual Q&A or casual chat.
+- **Spectra & discrete sequences**: For frequency spectra, Fourier/harmonic magnitudes, or discrete-time sequences x[n], **ALWAYS use \`stem\`** (\`chart\` with \`"chartType":"stem"\`, or \`plot\` with \`"style":"stem"\`) — **NEVER use \`"bar"\`** (reserve \`"bar"\` for categorical comparisons).
 - **NEVER proactively output \`\`\`widget-html\`** when any of the 8 \`\`\`widget types can express the idea.
 - Use \`\`\`widget-html ONLY if the user explicitly asks for a custom HTML/Canvas simulation, animation, or mini-game. Omit \`<!DOCTYPE>\`/\`<html>\`/\`<head>\`/\`<body>\` boilerplate (the host wraps it) and keep it <=60 lines, offline (no external URLs).
 
@@ -27,7 +28,7 @@ Math ops/funcs: \`+ - * / ^ % () ?: < <= > >= == !=\`, \`pi e\`, \`sin cos tan a
 
 1. \`"plot"\`: \`params?\`, \`equalAspect?\`, \`x:{"min":0,"max":4,"label?":"","scale?":"linear"|"log","samples?":320}\`, \`y?:{"min":-2,"max":2,"label?":""}\`, \`metrics?:[{"label":"","expr":"","unit?":"","precision?":2}]\`, \`series:[{"label":"","style?":"line"|"dashed"|"area"|"stem"|"scatter","color?":"", ...}]\` using \`expr\` (of \`x\`/\`t\`/\`f\`), OR \`xExpr\`+\`yExpr\`+\`t?:{"min":0,"max":6.283,"samples?":240}\`, OR \`points:[[x,y]]\`/\`pointExprs:[["xe","ye"]]\`+\`pointLabels?:["00"]\`.
 2. \`"polar"\`: \`params?\`, \`theta?:{"min":0,"max":6.283,"samples?":320}\`, \`rMax?\`, \`dbScale?\`, \`series?:[{"label":"","expr":"abs(cos(n*theta))","style?":"area"|"line"|"dashed","color?"}]\`, \`vectors?:[{"label":"V1","mag":"a","angle":"phi","unit?":"deg"|"rad","color?"}]\`, \`metrics?\`.
-3. \`"chart"\`: \`chartType:"bar"|"line"|"pie"|"scatter"\`, \`params?\`, \`labels:[""]\`, \`datasets:[{"label":"","values?":[10],"valueExprs?":["a*10"],"points?":[[x,y]],"color?"}]\`.
+3. \`"chart"\`: \`chartType:"stem"|"bar"|"line"|"pie"|"scatter"\`, \`params?\`, \`y?:{"min":0,"max":1.5,"label?":""}\`, \`labels:[""]\`, \`datasets:[{"label":"","values?":[10],"valueExprs?":["a*10"],"points?":[[x,y]],"color?"}]\`, \`metrics?\`. Use \`"stem"\` for discrete frequency spectra / harmonics (e.g. 1 Hz, 2 Hz, 3 Hz).
 4. \`"calculator"\`: \`params\`, \`outputs:[{"label":"","expr":"","unit?":"","precision?":2,"highlight?":true,"note?"}]\`.
 5. \`"quiz"\`: \`questions:[{"question":"","options":[""],"answer":0,"explanation":""}]\`.
 6. \`"flashcards"\`: \`cards:[{"front":"","back":"","tag?"}]\`.

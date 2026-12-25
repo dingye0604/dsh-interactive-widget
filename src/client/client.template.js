@@ -38,7 +38,7 @@ window.__ModuleLoader__.load({
     __BRIDGE_SOURCE__
     __DECLARATIVE_WIDGETS_SOURCE__
 
-    const { renderDeclarativeBody } = createDeclarativeWidgets(React, {
+    const { renderDeclarativeBody, niceScale, niceTicksInRange } = createDeclarativeWidgets(React, {
       compileMathExpression,
       evaluateMathExpression,
     })
@@ -396,7 +396,8 @@ window.__ModuleLoader__.load({
       if (streaming) {
         const title = extractStreamingField(code, 'title') || '正在生成交互小组件…'
         const typeKey = extractStreamingField(code, 'type')
-        const badge = TYPE_BADGES[typeKey] || 'Widget'
+        const chartTypeKey = typeKey === 'chart' ? extractStreamingField(code, 'chartType') : ''
+        const badge = chartTypeKey === 'stem' ? '频谱 / 离散图' : (TYPE_BADGES[typeKey] || 'Widget')
         return h('div', {
           className: 'dsh-widget-card',
           'data-dsh-widget': 'streaming',
@@ -440,7 +441,13 @@ window.__ModuleLoader__.load({
 
       const title = typeof spec.title === 'string' && spec.title.trim() ? spec.title.trim() : '交互小组件'
       const subtitle = typeof spec.subtitle === 'string' && spec.subtitle.trim() ? spec.subtitle.trim() : ''
-      const badge = TYPE_BADGES[spec.type] || 'Widget'
+      const isStemChart = spec.type === 'chart' && spec.chartType === 'stem'
+      const isStemPlot = spec.type === 'plot'
+        && Array.isArray(spec.series) && spec.series.length > 0
+        && spec.series.every((s) => s && s.style === 'stem')
+      const badge = (isStemChart || isStemPlot)
+        ? '频谱 / 离散图'
+        : (TYPE_BADGES[spec.type] || 'Widget')
 
       return h(WidgetShell, {
         title,
@@ -786,6 +793,8 @@ window.__ModuleLoader__.load({
     exports.evaluateMathExpression = evaluateMathExpression
     exports.buildSandboxDocument = buildSandboxDocument
     exports.SUPPORTED_WIDGET_TYPES = SUPPORTED_WIDGET_TYPES
+    exports.niceScale = niceScale
+    exports.niceTicksInRange = niceTicksInRange
     return module.exports
   },
 })
