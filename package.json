@@ -1,7 +1,7 @@
 {
   "name": "dsh-interactive-widget",
-  "version": "0.3.0",
-  "description": "Study Mode & generative interactive inline widgets for DeepSeek Harness",
+  "version": "0.4.0",
+  "description": "Chat-mode-exclusive interactive inline widgets for DeepSeek Harness",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -39,7 +39,6 @@
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-tool"

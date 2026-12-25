@@ -1,37 +1,34 @@
 /**
- * Host entry for dsh-interactive-widget.
+ * Host entry for dsh-interactive-widget (Chat-Mode-exclusive, DSH 0.3.0+).
  *
- * Registers per-session Study Mode (`studyMode` projection + `/study` command)
- * and dynamically contributes the Study & Interactive Widget system-prompt
- * section ONLY while Study Mode is enabled in the active session (0 tokens in
- * ordinary work/coding sessions).
+ * Uses `ctx.systemPrompt.context({ required: true, interpolate: false })` so
+ * the guidance cleanly passes through Chat Mode's `persona.complete = true` &
+ * `includeRuntimeContext = false` while contributing 0 tokens / 0 messages to
+ * Standard, PTC, Minimal, or any non-chat session.
  */
 
 import { PLUGIN_NAME } from './validate.js'
 import {
-  PROMPT_SECTION_NAME,
-  PROMPT_SECTION_ORDER,
-  WIDGET_SYSTEM_PROMPT,
+  PROMPT_CONTEXT_NAME,
+  PROMPT_CONTEXT_ORDER,
+  WIDGET_CONTEXT_PROMPT,
 } from './prompt.js'
-import { mountStudyMode } from './study-mode.js'
+import { mountChatModeWidgets } from './chat-mode.js'
 
 export const name = PLUGIN_NAME
-export const inject = ['systemPrompt', 'sessionProjections']
+export const inject = ['systemPrompt', 'sessionProjections', 'agentPresets']
 
 /**
  * @param {import('@deepseek-ai/cordis').Context} ctx
  */
 export function apply(ctx) {
-  const studyMode = mountStudyMode(ctx)
+  const controller = mountChatModeWidgets(ctx)
 
-  ctx.systemPrompt.section({
-    name: PROMPT_SECTION_NAME,
-    order: PROMPT_SECTION_ORDER,
+  ctx.systemPrompt.context({
+    name: PROMPT_CONTEXT_NAME,
+    order: PROMPT_CONTEXT_ORDER,
+    required: true,
     interpolate: false,
-    text: (context) => {
-      const session = context && context.agent && context.agent.session
-      if (!session) return ''
-      return studyMode.isActive(session) ? WIDGET_SYSTEM_PROMPT : ''
-    },
+    text: (context) => (controller.shouldInjectFor(context) ? WIDGET_CONTEXT_PROMPT : ''),
   })
 }

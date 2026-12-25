@@ -26,11 +26,12 @@ async function test(label, fn) {
 await test('package.json and cordis.patch.yml declare valid DSH bundle metadata', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-interactive-widget')
+  assert.equal(pkg.version, '0.4.0')
   assert.equal(pkg.main, 'lib/index.js')
   assert.equal(pkg.exports['./client'], './lib/client.js')
   assert.equal(pkg.dsh?.client?.platform, 'web')
   assert.equal(pkg.dsh?.client?.immediately, true)
-  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-sidebar'))
+  assert.ok(!pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-sidebar'), 'sidebar injection should be removed')
   assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-chat'))
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
 
@@ -38,20 +39,22 @@ await test('package.json and cordis.patch.yml declare valid DSH bundle metadata'
   assert.match(patch, /name:\s*dsh-interactive-widget/)
 })
 
-await test('Host Study Mode stays 0-token by default, scopes per session, and handles /study commands', async () => {
+await test('Host binds exclusively to Chat preset (required:true context), defaults ON in chat, 0-token in non-chat', async () => {
   assert.equal(hostMod.name, 'dsh-interactive-widget')
-  assert.deepEqual(hostMod.inject, ['systemPrompt', 'sessionProjections'])
+  assert.deepEqual(hostMod.inject, ['systemPrompt', 'sessionProjections', 'agentPresets'])
   assert.equal(typeof hostMod.apply, 'function')
 
-  const sections = []
+  const contexts = []
   const projections = []
   const commands = []
-
-  // Minimal stateful projection harness mirroring dsh-session-projection
   const projStates = new WeakMap()
-  const makeSession = () => {
+  const presetBySession = new WeakMap()
+  const presetByCtx = new WeakMap()
+
+  const makeAgent = (presetId) => {
     const events = []
-    return {
+    const session = {
+      header: { agentPreset: presetId },
       events,
       append(type, data) {
         const ev = { type, data }
@@ -66,12 +69,16 @@ await test('Host Study Mode stays 0-token by default, scopes per session, and ha
         return ev
       },
     }
+    const agentCtx = {}
+    presetBySession.set(session, presetId)
+    presetByCtx.set(agentCtx, presetId)
+    return { ctx: agentCtx, session }
   }
 
   hostMod.apply({
     systemPrompt: {
-      section(entry) {
-        sections.push(entry)
+      context(entry) {
+        contexts.push(entry)
         return () => {}
       },
     },
@@ -85,6 +92,10 @@ await test('Host Study Mode stays 0-token by default, scopes per session, and ha
           dispose: async () => {},
         }
       },
+    },
+    agentPresets: {
+      composedPreset(agentCtx) { return presetByCtx.get(agentCtx) },
+      presetForSession(session) { return presetBySession.get(session) ?? null },
     },
     inject(deps, fn) {
       if (deps.includes('commands')) {
@@ -100,54 +111,54 @@ await test('Host Study Mode stays 0-token by default, scopes per session, and ha
     },
   })
 
-  // Allow projection registration promise to settle
   await Promise.resolve()
 
-  assert.equal(sections.length, 1)
-  assert.equal(sections[0].name, 'dsh-interactive-widget:guidance')
-  assert.equal(sections[0].interpolate, false)
-  assert.equal(typeof sections[0].text, 'function')
+  assert.equal(contexts.length, 1)
+  assert.equal(contexts[0].name, 'dsh-interactive-widget:guidance')
+  assert.equal(contexts[0].required, true, 'must set required:true to pass through Chat mode persona complete/suppressRuntimeContext')
+  assert.equal(contexts[0].interpolate, false)
+  assert.equal(typeof contexts[0].text, 'function')
+
   assert.equal(projections.length, 1)
-  assert.equal(projections[0].key, 'studyMode')
+  assert.equal(projections[0].key, 'chatWidgets')
   assert.equal(projections[0].wire.summary, true)
+  assert.deepEqual(projections[0].init(), { enabled: true })
+
   assert.equal(commands.length, 1)
-  assert.equal(commands[0].name, 'study')
+  assert.equal(commands[0].name, 'widget')
 
-  const workSession = makeSession()
-  const studySession = makeSession()
-  const steered = []
-  const studyAgent = { session: studySession, steer: (msg) => steered.push(msg) }
+  const stdAgent = makeAgent('standard')
+  const ptcAgent = makeAgent('ptc')
+  const chatAgent = makeAgent('chat')
+  const chatAgent2 = makeAgent('chat')
 
-  // Default: 0-token injection in both sessions
-  assert.equal(sections[0].text({ agent: { session: workSession } }), '')
-  assert.equal(sections[0].text({ agent: studyAgent }), '')
+  // Non-chat modes: strictly 0-token empty string
+  assert.equal(contexts[0].text({ agent: stdAgent, session: stdAgent.session }), '')
+  assert.equal(contexts[0].text({ agent: ptcAgent, session: ptcAgent.session }), '')
 
-  // Enter study mode with an immediate question
-  const resOn = commands[0].handler({ agent: studyAgent, rawInput: '解释一下傅里叶变换', attachments: [] })
-  assert.equal(resOn.kind, 'success')
-  assert.equal(steered.length, 1)
-  assert.equal(steered[0].role, 'user')
-  assert.equal(steered[0].content[0].text, '解释一下傅里叶变换')
+  // Chat mode: enabled by default on turn 1
+  const chatText = contexts[0].text({ agent: chatAgent, session: chatAgent.session })
+  assert.ok(chatText.includes('Inline Interactive Widgets (Chat Mode)'))
+  assert.ok(chatText.includes('```widget'))
+  assert.ok(chatText.includes('NEVER proactively output'))
+  assert.ok(chatText.includes('equalAspect'))
+  assert.ok(chatText.length < 3600, 'chat context prompt should stay compact')
 
-  // Prompt active ONLY in studySession, still empty in workSession
-  const activePrompt = sections[0].text({ agent: studyAgent })
-  assert.ok(activePrompt.includes('Study & Interactive Widget Mode'))
-  assert.ok(activePrompt.includes('```widget'))
-  assert.ok(activePrompt.includes('NEVER write standalone'))
-  assert.ok(activePrompt.includes('NEVER proactively output'))
-  assert.ok(activePrompt.includes('equalAspect'))
-  assert.ok(activePrompt.length < 4000, 'study prompt guidance should stay concise')
-  assert.equal(sections[0].text({ agent: { session: workSession } }), '')
+  // Running /widget in Standard mode returns clear error and never enables injection
+  const stdCmd = commands[0].handler({ agent: stdAgent, rawInput: 'on' })
+  assert.equal(stdCmd.kind, 'error')
+  assert.equal(contexts[0].text({ agent: stdAgent, session: stdAgent.session }), '')
 
-  // Toggle off restores 0-token state
-  const resOff = commands[0].handler({ agent: studyAgent, rawInput: 'off', attachments: [] })
-  assert.equal(resOff.kind, 'success')
-  assert.equal(sections[0].text({ agent: studyAgent }), '')
+  // Disabling widgets in chatAgent affects ONLY chatAgent (chatAgent2 stays ON)
+  const offRes = commands[0].handler({ agent: chatAgent, rawInput: 'off' })
+  assert.equal(offRes.kind, 'success')
+  assert.equal(contexts[0].text({ agent: chatAgent, session: chatAgent.session }), '')
+  assert.ok(contexts[0].text({ agent: chatAgent2, session: chatAgent2.session }).length > 0)
 
-  // Toggle back on via `toggle`
-  const resToggle = commands[0].handler({ agent: studyAgent, rawInput: 'toggle', attachments: [] })
-  assert.equal(resToggle.kind, 'success')
-  assert.ok(sections[0].text({ agent: studyAgent }).length > 0)
+  // Re-enabling via toggle restores guidance
+  const onRes = commands[0].handler({ agent: chatAgent, rawInput: 'toggle' })
+  assert.equal(onRes.kind, 'success')
+  assert.ok(contexts[0].text({ agent: chatAgent, session: chatAgent.session }).length > 0)
 })
 
 await test('Safe math expression engine evaluates engineering formulas without eval/Function', () => {
@@ -195,7 +206,7 @@ await test('Bridge builds CSP-protected documents and escapes script-closing seq
   assert.ok(!scriptMatch[1].includes('</script>'))
 })
 
-await test('Client bundle registers Study Mode controls (sidebar + composer), 8 declarative widgets, widget-html, and cleans up', async () => {
+await test('Client hides composer chip outside Chat mode, shows default-ON chip in Chat mode, mounts no sidebar button, renders all 8 widgets', async () => {
   const bundleCode = readFileSync(join(root, 'lib/client.js'), 'utf8')
 
   let registeredModule = null
@@ -270,38 +281,12 @@ await test('Client bundle registers Study Mode controls (sidebar + composer), 8 
   const cleanups = []
   const slotRegs = []
   const executedCommands = []
-  const selectedPanels = []
   let legacyCollectorDisposed = false
-
-  const listSnapshot = {
-    ids: ['sess_1'],
-    byId: {
-      sess_1: {
-        id: 'sess_1',
-        retainedBy: { mainView: 1 },
-        projectionValues: { studyMode: { active: false } },
-      },
-    },
-    projectionsBySession: {
-      sess_1: { values: { studyMode: { active: false } } },
-    },
-  }
 
   const fakeClientCtx = {
     effect(fn) {
       const dispose = fn()
       if (typeof dispose === 'function') cleanups.push(dispose)
-    },
-    get(service) {
-      if (service === 'layout') return { selectPanel: (id) => selectedPanels.push(id) }
-      if (service === 'uiWorkspace') return { startSession: () => {} }
-      return undefined
-    },
-    sessions: {
-      list: {
-        getSnapshot: () => listSnapshot,
-        subscribe: () => () => {},
-      },
     },
     remote: {
       commands: {
@@ -331,51 +316,50 @@ await test('Client bundle registers Study Mode controls (sidebar + composer), 8 
   const composerReg = slotRegs.find((r) => r.spec.name === 'conversation.input.left')
   const widgetFence = slotRegs.find((r) => r.spec.name === 'conversation.chat.markdown.fence' && r.spec.key === 'widget')
   const htmlFence = slotRegs.find((r) => r.spec.name === 'conversation.chat.markdown.fence' && r.spec.key === 'widget-html')
-  assert.ok(sidebarReg, 'must register sidebar.footer.action button')
+  assert.equal(sidebarReg, undefined, 'sidebar button must NOT be registered in Chat-Mode-exclusive design')
   assert.ok(composerReg, 'must register conversation.input.left chip')
   assert.ok(widgetFence, 'must register markdown fence key=widget')
   assert.ok(htmlFence, 'must register markdown fence key=widget-html')
 
-  // Verify SidebarStudyButton selector stability (primitive returns only) and click dispatch
-  const sidebarInjected = sidebarReg.spec.inject()
-  const sidebarBtnTree = sidebarReg.component({
-    wide: true,
-    useSessions: (selector) => {
-      const val = selector(listSnapshot)
-      assert.ok(val === undefined || typeof val === 'string' || typeof val === 'boolean', 'useSessions selector must return primitive for useSyncExternalStore stability')
-      return val
-    },
-    ...sidebarInjected,
-  })
-  assert.equal(sidebarBtnTree.props['data-active'], 'false')
-  sidebarBtnTree.props.onClick()
-  await Promise.resolve()
-  assert.equal(selectedPanels[0], 'conversation')
-  assert.deepEqual(executedCommands[0], { sessionId: 'sess_1', cmd: '/study on' })
+  const composerInjected = composerReg.spec.inject('sess_chat')
 
-  // Verify collapsed rail rendering when active
-  const activeSnapshot = {
-    ...listSnapshot,
-    projectionsBySession: { sess_1: { values: { studyMode: { active: true } } } },
-  }
-  const railBtnTree = sidebarReg.component({
-    wide: false,
-    useSessions: (selector) => selector(activeSnapshot),
-    ...sidebarInjected,
-  })
-  assert.equal(railBtnTree.props['data-active'], 'true')
-  assert.equal(railBtnTree.props['data-wide'], 'false')
-
-  // Verify ComposerStudyChip renders active state and dispatches /study off
-  const composerInjected = composerReg.spec.inject('sess_1')
-  const chipTree = composerReg.component({
-    useProjection: (key) => (key === 'studyMode' ? { active: true } : undefined),
+  // In Standard mode: chip returns null (completely invisible)
+  const stdChip = composerReg.component({
+    sessionId: 'sess_std',
+    useProjection: (key) => (key === 'agentPreset' ? 'standard' : undefined),
+    useSessions: (sel) => sel({ byId: { sess_std: { projectionValues: { agentPreset: 'standard' } } } }),
     ...composerInjected,
   })
-  assert.equal(chipTree.props['data-active'], 'true')
-  chipTree.props.onClick()
+  assert.equal(stdChip, null, 'composer chip must stay hidden in Standard mode')
+
+  // In Chat mode: chip renders active by default and clicking dispatches /widget off
+  const chatChip = composerReg.component({
+    sessionId: 'sess_chat',
+    useProjection: (key) => (key === 'agentPreset' ? 'chat' : undefined),
+    useSessions: (sel) => {
+      const val = sel({ byId: { sess_chat: { projectionValues: { agentPreset: 'chat' } } } })
+      assert.ok(val === undefined || typeof val === 'string', 'useSessions selector must return primitive')
+      return val
+    },
+    ...composerInjected,
+  })
+  assert.ok(chatChip, 'composer chip must render in Chat mode')
+  assert.equal(chatChip.props['data-active'], 'true', 'widgets default ON in Chat mode')
+  chatChip.props.onClick()
   await Promise.resolve()
-  assert.deepEqual(executedCommands[1], { sessionId: 'sess_1', cmd: '/study off' })
+  assert.deepEqual(executedCommands[0], { sessionId: 'sess_chat', cmd: '/widget off' })
+
+  // In Chat mode with chatWidgets.enabled === false: chip shows inactive and clicking dispatches /widget on
+  const offChip = composerReg.component({
+    sessionId: 'sess_chat',
+    useProjection: (key) => (key === 'agentPreset' ? 'chat' : key === 'chatWidgets' ? { enabled: false } : undefined),
+    useSessions: () => 'chat',
+    ...composerInjected,
+  })
+  assert.equal(offChip.props['data-active'], 'false')
+  offChip.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(executedCommands[1], { sessionId: 'sess_chat', cmd: '/widget on' })
 
   function findNodes(node, predicate, out = []) {
     if (!node || typeof node !== 'object') return out
@@ -391,7 +375,7 @@ await test('Client bundle registers Study Mode controls (sidebar + composer), 8 
     return out
   }
 
-  // Render all 8 declarative widget types (including parametric QPSK constellation)
+  // Render all 8 declarative widget types
   const samples = [
     {
       type: 'plot',

@@ -1,29 +1,25 @@
 /**
- * Concise Study Mode system-prompt section.
+ * Concise Chat-Mode-exclusive interactive widget guidance.
  *
- * Only injected into sessions where Study Mode is actively enabled (0 tokens in
- * normal coding/work sessions). Combines lightweight interactive tutoring style
- * with fast declarative ```widget JSON schemas and strict anti-bloat speed rules.
+ * Injected via `ctx.systemPrompt.context({ required: true, interpolate: false })`
+ * ONLY for sessions running under the native `chat` agent preset while widgets
+ * are enabled (0 tokens in Standard/PTC/Minimal or when toggled off).
+ * Focused strictly on crisp inline interactive visuals without overriding
+ * DeepSeek Chat mode's natural conversational voice.
  */
 
-export const PROMPT_SECTION_NAME = 'dsh-interactive-widget:guidance'
-export const PROMPT_SECTION_ORDER = 2900
+export const PROMPT_CONTEXT_NAME = 'dsh-interactive-widget:guidance'
+export const PROMPT_CONTEXT_ORDER = 950
 
-export const WIDGET_SYSTEM_PROMPT = `## Study & Interactive Widget Mode (Active)
+export const WIDGET_CONTEXT_PROMPT = `## Inline Interactive Widgets (Chat Mode)
 
-The user explicitly enabled **Study Mode** for this conversation. Act as a clear, engaging study companion and embed fast interactive widgets inline in Markdown whenever they sharpen intuition.
+You can embed fast, live interactive visuals directly inside your Markdown reply using fenced code blocks. They render inline in place of the code block (no tool call needed).
 
-### Teaching & pacing style
-- Build intuition before diving into derivations: core idea first, then key formula/mechanism, then concise takeaway.
-- Use clean analogies, highlight edge cases or common misconceptions, and keep prose crisp around widgets.
-- When exploring a concept, proactively offer or include a quick check (e.g., a 2–3 question \`quiz\` or \`flashcards\` deck) when appropriate without being pushy.
-
-### Speed & widget selection rules
-- Embed visuals directly in Markdown fenced blocks (no tool call and no file write).
-- **Always default to compact \`\`\`widget JSON** (10–30 lines) so replies arrive quickly.
-- Proactively add \`\`\`widget when interactivity clarifies waveforms, Bode/polar/antenna plots, constellations, trajectories, formulas, charts, quizzes, flashcards, timelines, or comparisons. Skip widgets for simple factual follow-ups.
-- **NEVER write standalone \`.html\` files to disk** for chat visuals, and **NEVER proactively output \`\`\`widget-html\`** if any of the 8 \`\`\`widget types fits.
-- Use \`\`\`widget-html ONLY when the user explicitly requests a custom HTML/Canvas simulation, animation, or game. Omit \`<!DOCTYPE>\`/\`<html>\`/\`<head>\`/\`<body>\` boilerplate (host wraps it) and keep it <=60 lines, offline (no external URLs).
+### Speed & selection rules
+- **Always default to compact \`\`\`widget JSON** (10–30 lines) so replies stay fast.
+- Proactively add \`\`\`widget when interactivity makes an explanation noticeably clearer: waveforms, Bode/polar/antenna plots, constellations, trajectories, formulas/calculators, numeric charts, quizzes, flashcards, timelines, or comparison tables. Skip widgets for simple factual Q&A or casual chat.
+- **NEVER proactively output \`\`\`widget-html\`** when any of the 8 \`\`\`widget types can express the idea.
+- Use \`\`\`widget-html ONLY if the user explicitly asks for a custom HTML/Canvas simulation, animation, or mini-game. Omit \`<!DOCTYPE>\`/\`<html>\`/\`<head>\`/\`<body>\` boilerplate (the host wraps it) and keep it <=60 lines, offline (no external URLs).
 
 ### \`\`\`widget JSON (valid JSON, no comments/trailing commas)
 Common: \`type\`, \`title\`, \`subtitle?\`, \`params?: [{"name":"m","label":"m","min":0,"max":1.5,"step":0.05,"value":0.8,"unit":""}]\`.

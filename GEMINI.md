@@ -2,20 +2,19 @@
 
 ## 目标
 
-为 DeepSeek Harness（目标版本 `0.2.2-rc.5`，Web / Desktop 客户端）提供可一键开关的**「学习模式（Study Mode）」**与聊天内联交互小组件插件：
+为 DeepSeek Harness（目标版本 `0.3.0-rc.4`，Web / Desktop 客户端）提供**「聊天模式（`agentPreset === 'chat'`）」专属**的内联交互小组件插件：
 
-- **Host 端（默认关闭 · 0 Token 干扰 · 会话级模式）**：
-  - 通过 `ctx.sessionProjections.register` 注册 `studyMode` 会话投影（折叠 `interactive-widget/mode` 非展示事件），跨会话独立、重启持久恢复并自动同步至桌面端与 Web 端。
-  - 通过 `ctx.systemPrompt.section` 动态按当前会话状态决定注入内容：**未开启学习模式时返回空串（0 Token 注入）**；开启后注入「轻量学习伴侣引导 + 8 类极速声明式 `widget` JSON 引导 + 禁止主动输出 `widget-html`/写独立 `.html` 文件的提速约束」。
-  - 通过 `ctx.commands.register` 注册 `/study` 命令（支持 `/study`、`/study on`、`/study off`、`/study toggle`、`/study <提问>`）。
-- **Client 端（侧边栏 + 输入框双入口 + 双轨 Markdown 围栏内联渲染）**：
-  - **模式入口**：
-    - 左侧边栏按钮（`sidebar.footer.action`）：支持展开态与 56px 折叠图标条，一键切换当前会话的学习模式（不在对话页时自动切回/新建对话并开启）。
-    - 输入框左下角模式胶囊（`conversation.input.left`）：实时读取 `useProjection('studyMode')` 并一键进/出学习模式，与侧边栏和 `/study` 命令完全同步。
-  - **常驻渲染器**（退出学习模式后历史小组件依然可交互）：
+- **Host 端（严格绑定聊天模式 · 非聊天模式 0 Token 零存在感）**：
+  - 通过 `ctx.agentPresets.composedPreset(agent.ctx) ?? ctx.agentPresets.presetForSession(session)` 精准识别聊天模式（`chat`）：
+    - **非聊天模式（标准模式 / PTC / Minimal 等）**：完全静默，返回空串，0 Token 注入、0 消息。
+    - **聊天模式（`chat`）**：默认自动开启交互小组件。由于官方 `chat` preset 的 `persona` 配置了 `complete: true` 与 `includeRuntimeContext: false`，Host 端通过带 `required: true` 的 `ctx.systemPrompt.context(...)` 合法穿透注入紧凑的小组件指引（仅聚焦按需自然配交互小组件与极速声明式 JSON，不干涉聊天模式原有对话人格）。
+  - 通过 `ctx.sessionProjections.register` 注册 `chatWidgets` 会话投影（默认 `{ enabled: true }`，折叠 `interactive-widget/toggle` 事件）并注册 `/widget` 斜杠命令（支持 `/widget`、`/widget on`、`/widget off`、`/widget toggle`），允许用户在聊天模式下按会话临时关闭或重新开启小组件。
+- **Client 端（仅聊天模式展示轻巧开关 · 围栏渲染器常驻后台）**：
+  - **聊天模式专属开关**：仅在 `agentPreset === 'chat'` 的会话中，于输入框左下角（`conversation.input.left`）显示轻巧的「小组件」胶囊开关（默认高亮开启，点击一键在当前聊天会话切换开/关）；在非聊天模式下完全隐藏，不占侧边栏位置。
+  - **常驻渲染器**（无论切到哪个历史会话或关闭开关，历史小组件始终可交互）：
     - `conversation.chat.markdown.fence` 接管 `widget`（8 类原生声明式组件：`plot` 含对数波特图/频谱/参数方程/等比轴散点星座图、`polar` 含 dB 方向图/相量、`chart`、`calculator`、`quiz`、`flashcards`、`timeline`、`compare`）和 `widget-html`（按需自由 HTML 沙箱）。
     - 保留对旧版 `render_widget` 历史记录的只读兼容（`turnTail` + 紧凑 `tool.call.toolview` 行）。
-- **CLI / Headless 降级**：`/study` 命令同样可用；无前端时 Markdown 围栏自然回退为可读代码块。
+- **CLI / Headless 降级**：Markdown 围栏本身为可读 JSON/HTML，无前端时自然回退为普通代码块。
 
 ## 目录约定
 
@@ -28,24 +27,24 @@ dsh-interactive-widget/
 │   ├── index.js         # Host 端入口（由 scripts/build.mjs 生成）
 │   └── client.js        # Client 端构建产物（window.__ModuleLoader__ 格式，勿手改）
 ├── src/
-│   ├── host/            # Host 端源码：studyMode 投影、/study 命令、动态 systemPrompt
+│   ├── host/            # Host 端源码：聊天模式检测、chatWidgets 投影、/widget 命令、required context
 │   ├── engine/          # 纯 JS 无 eval 数学表达式解析器
 │   ├── bridge/          # widget-html 的 iframe CSP 文档构建器
-│   └── client/          # 侧边栏/输入框模式开关、Fence 渲染器、8 类声明式组件与样式
+│   └── client/          # 聊天模式输入框胶囊、Fence 渲染器、8 类声明式组件与样式
 ├── scripts/
 │   └── build.mjs        # 零重依赖构建脚本（仅用 Node 24 内置模块）
 └── tests/
-    └── verify.mjs       # 离线契约、学习模式生命周期、表达式求值与安全边界测试
+    └── verify.mjs       # 离线契约、聊天模式隔离、表达式求值与安全边界测试
 ```
 
 ## 工程与安全约束
 
 1. **零外部运行时依赖**：仅使用 Node.js 内置模块与 DSH 宿主提供的 `react` 模块，不引入第三方 npm 包，不安装全局依赖。
-2. **默认零侵入**：学习模式默认关闭，普通工作/编程会话 0 Token 额外注入。
+2. **严格模式隔离**：非聊天模式 0 Token 额外注入、0 UI 占位；聊天模式默认开启且支持按会话随时关闭。
 3. **声明式求值零 `eval`**：`src/engine/math-expr.js` 采用纯递归下降解析器，禁止 `eval`、`new Function`。
 4. **自由 HTML 严格沙箱**：`widget-html` 仅允许 `sandbox="allow-scripts"` 与离线 CSP，严禁 `allow-same-origin`。
 5. **实底可读性保护**：对半透明玻璃主题/壁纸自动升为实色底并加 `isolation: isolate`。
-6. **可逆生命周期**：Host 的投影/命令/提示词与 Client 的样式表、插槽注册均绑定到 Cordis 生命周期，卸载后完整清理。
+6. **可逆生命周期**：Host 的上下文/投影/命令与 Client 的样式表、插槽注册均绑定到 Cordis 生命周期，卸载后完整清理。
 
 ## 验证命令
 
