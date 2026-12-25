@@ -39,40 +39,59 @@ await test('package.json and cordis.patch.yml declare valid DSH bundle metadata'
   assert.match(patch, /name:\s*dsh-interactive-widget/)
 })
 
-await test('Host binds exclusively to Chat preset (required:true context), defaults ON in chat, 0-token in non-chat', async () => {
+await test('Host binds exclusively to Chat preset (required:true context), defaults ON in chat, writes ignorable plugin records only, 0-token in non-chat', async () => {
   assert.equal(hostMod.name, 'dsh-interactive-widget')
   assert.deepEqual(hostMod.inject, ['systemPrompt', 'sessionProjections', 'agentPresets'])
   assert.equal(typeof hostMod.apply, 'function')
 
+  const PLUGIN_RECORD_TYPE = /^plugin:[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*$/u
+  assert.match(hostMod.WIDGET_TOGGLE_EVENT, PLUGIN_RECORD_TYPE, 'toggle event must follow DSH plugin: record grammar')
+
   const contexts = []
   const projections = []
   const commands = []
+  const pluginRecordWrites = []
   const projStates = new WeakMap()
   const presetBySession = new WeakMap()
   const presetByCtx = new WeakMap()
+
+  const commitPluginRecord = (session, type, data) => {
+    assert.match(type, PLUGIN_RECORD_TYPE, 'appendPluginRecord type must follow plugin: grammar')
+    const ev = { type, seq: session.events.length, time: Date.now(), data, ignorable: true }
+    session.events.push(ev)
+    pluginRecordWrites.push({ session, ev })
+    for (const def of projections) {
+      const cur = projStates.get(session) ?? def.init()
+      const next = def.apply(cur, ev)
+      def.stateSchema.parse(next)
+      def.wire.viewSchema.parse(def.wire.view(next))
+      projStates.set(session, next)
+    }
+    return ev.seq
+  }
 
   const makeAgent = (presetId) => {
     const events = []
     const session = {
       header: { agentPreset: presetId },
       events,
-      append(type, data) {
-        const ev = { type, data }
-        events.push(ev)
-        for (const def of projections) {
-          const cur = projStates.get(this) ?? def.init()
-          const next = def.apply(cur, ev)
-          def.stateSchema.parse(next)
-          def.wire.viewSchema.parse(def.wire.view(next))
-          projStates.set(this, next)
-        }
-        return ev
+      append(type) {
+        throw new Error(`Forbidden direct session.append("${type}") — must use appendPluginRecord with ignorable: true`)
       },
     }
     const agentCtx = {}
     presetBySession.set(session, presetId)
     presetByCtx.set(agentCtx, presetId)
     return { ctx: agentCtx, session }
+  }
+
+  const fakeLoader = {
+    *entries() {
+      yield {
+        options: { name: '@deepseek-ai/dsh-session-store' },
+        moduleNamespace: { appendPluginRecord: commitPluginRecord },
+      }
+    },
   }
 
   hostMod.apply({
@@ -98,6 +117,9 @@ await test('Host binds exclusively to Chat preset (required:true context), defau
       presetForSession(session) { return presetBySession.get(session) ?? null },
     },
     inject(deps, fn) {
+      if (deps.includes('loader')) {
+        fn({ loader: fakeLoader })
+      }
       if (deps.includes('commands')) {
         fn({
           commands: {
@@ -121,6 +143,7 @@ await test('Host binds exclusively to Chat preset (required:true context), defau
 
   assert.equal(projections.length, 1)
   assert.equal(projections[0].key, 'chatWidgets')
+  assert.equal(projections[0].stateVersion, 2)
   assert.equal(projections[0].wire.summary, true)
   assert.deepEqual(projections[0].init(), { enabled: true })
 
@@ -152,17 +175,40 @@ await test('Host binds exclusively to Chat preset (required:true context), defau
   const stdCmd = commands[0].handler({ agent: stdAgent, rawInput: 'on' })
   assert.equal(stdCmd.kind, 'error')
   assert.equal(contexts[0].text({ agent: stdAgent, session: stdAgent.session }), '')
+  assert.equal(pluginRecordWrites.length, 0)
 
-  // Disabling widgets in chatAgent affects ONLY chatAgent (chatAgent2 stays ON)
+  // Disabling widgets in chatAgent commits an ignorable plugin record and affects ONLY chatAgent
   const offRes = commands[0].handler({ agent: chatAgent, rawInput: 'off' })
   assert.equal(offRes.kind, 'success')
+  assert.equal(pluginRecordWrites.length, 1)
+  assert.equal(pluginRecordWrites[0].ev.type, 'plugin:dsh-interactive-widget/toggle')
+  assert.equal(pluginRecordWrites[0].ev.ignorable, true)
+  assert.deepEqual(pluginRecordWrites[0].ev.data, { enabled: false })
   assert.equal(contexts[0].text({ agent: chatAgent, session: chatAgent.session }), '')
   assert.ok(contexts[0].text({ agent: chatAgent2, session: chatAgent2.session }).length > 0)
 
-  // Re-enabling via toggle restores guidance
+  // Re-enabling via toggle commits another ignorable plugin record and restores guidance
   const onRes = commands[0].handler({ agent: chatAgent, rawInput: 'toggle' })
   assert.equal(onRes.kind, 'success')
+  assert.equal(pluginRecordWrites.length, 2)
+  assert.equal(pluginRecordWrites[1].ev.ignorable, true)
+  assert.deepEqual(pluginRecordWrites[1].ev.data, { enabled: true })
   assert.ok(contexts[0].text({ agent: chatAgent, session: chatAgent.session }).length > 0)
+
+  // Without loader/appendPluginRecord: still toggles safely in-memory and NEVER calls session.append
+  const fallbackCmds = []
+  const fallbackCtxs = []
+  hostMod.apply({
+    systemPrompt: { context(entry) { fallbackCtxs.push(entry); return () => {} } },
+    sessionProjections: { async register() { return { stateOf: () => ({ enabled: true }), dispose: async () => {} } } },
+    agentPresets: { composedPreset: () => 'chat', presetForSession: () => 'chat' },
+    inject(deps, fn) {
+      if (deps.includes('commands')) fn({ commands: { register(def) { fallbackCmds.push(def); return () => {} } } })
+    },
+  })
+  const fallbackAgent = makeAgent('chat')
+  assert.equal(fallbackCmds[0].handler({ agent: fallbackAgent, rawInput: 'off' }).kind, 'success')
+  assert.equal(fallbackCtxs[0].text({ agent: fallbackAgent, session: fallbackAgent.session }), '')
 })
 
 await test('Safe math expression engine evaluates engineering formulas without eval/Function', () => {

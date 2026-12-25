@@ -10,8 +10,18 @@
 
 export const CHAT_PRESET_ID = 'chat'
 export const WIDGET_PROJECTION_KEY = 'chatWidgets'
-export const WIDGET_TOGGLE_EVENT = 'interactive-widget/toggle'
+export const WIDGET_TOGGLE_EVENT = 'plugin:dsh-interactive-widget/toggle'
+export const LEGACY_WIDGET_TOGGLE_EVENT = 'interactive-widget/toggle'
 export const WIDGET_COMMAND_NAME = 'widget'
+
+function isWidgetToggleEvent(event) {
+  return Boolean(
+    event
+    && (event.type === WIDGET_TOGGLE_EVENT || event.type === LEGACY_WIDGET_TOGGLE_EVENT)
+    && event.data
+    && typeof event.data.enabled === 'boolean'
+  )
+}
 
 function parseChatWidgetState(value) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -42,11 +52,11 @@ export const chatWidgetStateSchema = {
  */
 export const chatWidgetProjectionDefinition = {
   key: WIDGET_PROJECTION_KEY,
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: chatWidgetStateSchema,
   init: () => ({ enabled: true }),
   apply: (state, event) => {
-    if (event && event.type === WIDGET_TOGGLE_EVENT && event.data && typeof event.data.enabled === 'boolean') {
+    if (isWidgetToggleEvent(event)) {
       if (state.enabled === event.data.enabled) return state
       return { enabled: event.data.enabled }
     }
@@ -90,11 +100,32 @@ function scanSessionEnabled(session) {
   if (!Array.isArray(events)) return true
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i]
-    if (ev && ev.type === WIDGET_TOGGLE_EVENT && ev.data && typeof ev.data.enabled === 'boolean') {
+    if (isWidgetToggleEvent(ev)) {
       return ev.data.enabled
     }
   }
   return true
+}
+
+/**
+ * Locate DSH's official `appendPluginRecord(session, type, data)` helper from
+ * the already-loaded `@deepseek-ai/dsh-session-store` module namespace via the
+ * Cordis loader. Plugin records are written with `ignorable: true` under the
+ * `plugin:` namespace so DSH's fail-closed persistence reader always admits them.
+ */
+function findAppendPluginRecord(loader) {
+  if (!loader || typeof loader.entries !== 'function') return null
+  try {
+    for (const entry of loader.entries()) {
+      const ns = entry && entry.moduleNamespace
+      if (ns && typeof ns.appendPluginRecord === 'function') {
+        return ns.appendPluginRecord
+      }
+    }
+  } catch {
+    // Ignore loader traversal failures
+  }
+  return null
 }
 
 /**
@@ -114,7 +145,24 @@ export function parseWidgetCommandInput(rawInput) {
  */
 export function mountChatModeWidgets(ctx) {
   let projectionHandle = null
+  let loaderRef = null
+  let appendPluginRecordFn = null
   const localCache = new WeakMap()
+
+  const attachLoader = (loader) => {
+    if (!loader) return
+    loaderRef = loader
+    const found = findAppendPluginRecord(loader)
+    if (found) appendPluginRecordFn = found
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['loader'], (loaderCtx) => {
+      attachLoader(loaderCtx && loaderCtx.loader)
+    })
+  } else if (ctx.loader) {
+    attachLoader(ctx.loader)
+  }
 
   if (ctx.sessionProjections && typeof ctx.sessionProjections.register === 'function') {
     const maybePromise = ctx.sessionProjections.register(chatWidgetProjectionDefinition)
@@ -133,6 +181,7 @@ export function mountChatModeWidgets(ctx) {
 
   function isWidgetEnabled(session) {
     if (!session) return false
+    if (localCache.has(session)) return Boolean(localCache.get(session))
     if (projectionHandle && typeof projectionHandle.stateOf === 'function') {
       try {
         const state = projectionHandle.stateOf(session)
@@ -141,7 +190,6 @@ export function mountChatModeWidgets(ctx) {
         // Fall through
       }
     }
-    if (localCache.has(session)) return Boolean(localCache.get(session))
     return scanSessionEnabled(session)
   }
 
@@ -161,9 +209,27 @@ export function mountChatModeWidgets(ctx) {
   function setEnabled(session, enabled) {
     const next = Boolean(enabled)
     const prev = isWidgetEnabled(session)
-    localCache.set(session, next)
-    if (prev !== next && typeof session.append === 'function') {
-      session.append(WIDGET_TOGGLE_EVENT, { enabled: next })
+    if (prev !== next) {
+      if (!appendPluginRecordFn && loaderRef) {
+        appendPluginRecordFn = findAppendPluginRecord(loaderRef)
+      }
+      if (!appendPluginRecordFn && typeof ctx.get === 'function') {
+        appendPluginRecordFn = findAppendPluginRecord(ctx.get('loader'))
+      }
+      // Strictly write via DSH's official ignorable plugin-record API; NEVER call
+      // `session.append()` with a custom event type because non-ignorable unknown
+      // events cause DSH's fail-closed persistence reader to reject the session log.
+      if (typeof appendPluginRecordFn === 'function') {
+        appendPluginRecordFn(session, WIDGET_TOGGLE_EVENT, { enabled: next })
+        localCache.delete(session)
+      } else {
+        localCache.set(session, next)
+        if (ctx.logger && typeof ctx.logger.warn === 'function') {
+          ctx.logger.warn(
+            'dsh-interactive-widget: appendPluginRecord unavailable; kept widget toggle in memory only to protect session log compatibility',
+          )
+        }
+      }
     }
     return { prev, next, changed: prev !== next }
   }

@@ -8,7 +8,7 @@
   - 通过 `ctx.agentPresets.composedPreset(agent.ctx) ?? ctx.agentPresets.presetForSession(session)` 精准识别聊天模式（`chat`）：
     - **非聊天模式（标准模式 / PTC / Minimal 等）**：完全静默，返回空串，0 Token 注入、0 消息。
     - **聊天模式（`chat`）**：默认自动开启交互小组件。由于官方 `chat` preset 的 `persona` 配置了 `complete: true` 与 `includeRuntimeContext: false`，Host 端通过带 `required: true` 的 `ctx.systemPrompt.context(...)` 合法穿透注入紧凑的小组件指引（仅聚焦按需自然配交互小组件与极速声明式 JSON，不干涉聊天模式原有对话人格）。
-  - 通过 `ctx.sessionProjections.register` 注册 `chatWidgets` 会话投影（默认 `{ enabled: true }`，折叠 `interactive-widget/toggle` 事件）并注册 `/widget` 斜杠命令（支持 `/widget`、`/widget on`、`/widget off`、`/widget toggle`），允许用户在聊天模式下按会话临时关闭或重新开启小组件。
+  - 通过 `ctx.sessionProjections.register` 注册 `chatWidgets` 会话投影（默认 `{ enabled: true }`，折叠 `plugin:dsh-interactive-widget/toggle` 插件记录）并注册 `/widget` 斜杠命令（支持 `/widget`、`/widget on`、`/widget off`、`/widget toggle`），允许用户在聊天模式下按会话临时关闭或重新开启小组件。所有自定义持久化事件必须通过 DSH 官方 `appendPluginRecord`（带 `ignorable: true` 与 `plugin:` 命名空间）写入，严禁调用 `session.append()` 写入非内置事件类型。
 - **Client 端（仅聊天模式展示轻巧开关 · 围栏渲染器常驻后台）**：
   - **聊天模式专属开关**：仅在 `agentPreset === 'chat'` 的会话中，于输入框左下角（`conversation.input.left`）显示轻巧的「小组件」胶囊开关（默认高亮开启，点击一键在当前聊天会话切换开/关）；在非聊天模式下完全隐藏，不占侧边栏位置。
   - **常驻渲染器**（无论切到哪个历史会话或关闭开关，历史小组件始终可交互）：
@@ -44,7 +44,7 @@ dsh-interactive-widget/
 3. **声明式求值零 `eval`**：`src/engine/math-expr.js` 采用纯递归下降解析器，禁止 `eval`、`new Function`。
 4. **自由 HTML 严格沙箱**：`widget-html` 仅允许 `sandbox="allow-scripts"` 与离线 CSP，严禁 `allow-same-origin`。
 5. **实底可读性保护**：对半透明玻璃主题/壁纸自动升为实色底并加 `isolation: isolate`。
-6. **可逆生命周期**：Host 的上下文/投影/命令与 Client 的样式表、插槽注册均绑定到 Cordis 生命周期，卸载后完整清理。
+6. **可逆生命周期与持久化兼容**：Host 的上下文/投影/命令与 Client 的样式表、插槽注册均绑定到 Cordis 生命周期，卸载后完整清理；自定义会话事件严格使用 `plugin:` 命名空间与 `ignorable: true`（`appendPluginRecord`），确保停用/卸载插件后历史会话仍可正常打开。
 
 ## 验证命令
 
