@@ -2,6 +2,18 @@
   "name": "dsh-interactive-widget",
   "version": "0.4.0",
   "description": "Chat-mode-exclusive interactive inline widgets for DeepSeek Harness",
+  "author": "Chen Dingli (dingye0604)",
+  "homepage": "https://github.com/dingye0604/dsh-interactive-widget#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dingye0604/dsh-interactive-widget.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dingye0604/dsh-interactive-widget/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -11,6 +23,7 @@
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
+    "LICENSE",
     "lib/index.js",
     "lib/client.js",
     "cordis.patch.yml",
